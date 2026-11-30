@@ -30,6 +30,70 @@ The unit also has a USB MIDI port, and RME publishes the SysEx protocol it speak
 that protocol, so you can read and change any setting from a shell, a script or an agent, and save
 whole setups under a name ("DJ stream", "PC listening") that you switch with one command.
 
+## Complete feature list
+
+- **Full RME SysEx v1.2 control from a single Python script**: standard library plus `libasound` via
+  `ctypes`, Python 3.8+, no pip packages, no root, works with PipeWire, PulseAudio, JACK or plain
+  ALSA.
+- **13 parameter scopes**: `input`, `line` (rear XLR/TRS outputs), `ph12` (Phones 1/2), `ph34`
+  (Phones 3/4), per-channel EQs (`input_eq_l`, `input_eq_r`, `line_eq_l`, `line_eq_r`,
+  `ph12_eq_l`, `ph12_eq_r`, `ph34_eq_l`, `ph34_eq_r`) and `device`.
+- **CLI subcommands**: `status`, `dump`, `get`, `set`, `list`, `watch`, `preset`, `profile`
+  (`list`, `show`, `save`, `load`), `raw`, `factory` and `help` (`-h` / `--help` on every
+  subcommand and profile action).
+- **Strict `--json` output**: every read-only query command (`status`, `dump`, `get`, `list`,
+  `profile list`, `profile show`) emits strict JSON to stdout; mutating commands and `watch` reject
+  `--json` with exit 2 before opening MIDI.
+- **Named profiles with safety guards**: user profiles in `~/.config/adi2/profiles/` override
+  bundled examples in `profiles/`. Profiles save routing and mode only by default (`--with-levels`
+  opts in to volumes, reference levels, mute, dim and line-vs-phones mutes), validate every key and
+  value before sending anything, apply changes in a safe order (quieter first, `basic_mode`,
+  routing, louder last), reconnect across `basic_mode` USB re-enumeration, and read back with one
+  drift retry.
+- **Volume protection**: `set` refuses raises over 6 dB (or raises when current volume is unknown)
+  unless `--force` is passed; `profile load` enforces the +6 dB phones volume guard.
+- **Hardware presets, live monitoring and raw SysEx**: load or save device setup slots `1..9`
+  (`preset load|save 1..9`), watch knob turns and remote changes live (`watch`), send raw SysEx
+  frames (`raw F0 ... F7`), or perform a gated factory reset (`factory --yes`).
+- **Optional PipeWire / WirePlumber setup**: `./install.sh --pipewire [--restart]` installs the Pro
+  Audio / no-suspend rule and stereo virtual devices (`RME Phones 1/2`, `RME In 1/2`), backing up
+  replaced files to `*.bak.<date-time>`.
+- **Read-only firmware tools and offline verification**: revision reader (`tools/adi2_fw.py`),
+  read-only flash reader with offline `--plan` mode (`tools/adi2_readback.py`), offline firmware
+  simulator (`tools/adi2_flash.py`), offline CLI and AST safety test suites (`tools/test_adi2_cli.py`,
+  `tools/test_adi2_flash.py`), and a guarded offline verify skill (`.claude/skills/verify/SKILL.md`).
+
+## Recent improvements
+
+- **ALSA sequencer transport**: `adi2` opens a named ALSA sequencer client (`adi2`) through
+  `libasound` and subscribes to the ADI-2 Pro port in both directions instead of opening raw
+  `/dev/snd/midiC*D0`. Other sequencer clients can share the port; if a DAW locks raw MIDI, `adi2`
+  names the holding process and exits 1. `ADI2_SEQ_PORT=client:port` targets a virtual or dead port
+  for offline testing.
+- **Pre-Dev command, flag, key and value validation (0 sequencer opens on bad input)**: `-h` /
+  `--help` on any subcommand or `profile` action exits 0 before `Dev()` opens `/dev/snd/seq` (even
+  when other arguments name a write). Unknown commands, unknown flags, wrong argument shapes,
+  out-of-range presets, non-hex `raw` bytes, unknown `get`/`set` scopes or parameter names, and
+  invalid or out-of-range `set` values print a clean error on stderr, nothing on stdout, and exit 2
+  with 0 sequencer opens.
+- **`basic_mode` USB reconnect and profile drift retry**: changing `device.basic_mode` makes the
+  unit drop off USB and re-enumerate. `adi2 profile load` waits for the unit to return, reconnects,
+  applies the remaining keys, reads back every profile key, retries any drifted setting once, and
+  exits 1 if a mismatch persists.
+- **Strict `--json` subcommands**: `status`, `dump`, `get`, `list`, `profile list` and
+  `profile show` support `--json` with consistent JSON payloads on stdout; mutating commands
+  (`set`, `profile save`, `profile load`, `preset`, `factory`, `raw`) and `watch` reject `--json`
+  with exit 2 before touching MIDI.
+- **AST no-write firmware safety tests**: `tools/test_adi2_flash.py` parses `tools/adi2_flash.py`,
+  `tools/adi2_readback.py` and `tools/adi2_fw.py` with Python's `ast` module to verify that the
+  simulator imports no device I/O modules or `/dev/` paths, and that the read-only USB tools only
+  issue read-only control/bulk-IN ioctls (`0xC0` vendor IN, `0x40/0x18/0x0001` read page, bulk IN
+  EP `0x88`).
+- **Offline verify skill**: `.claude/skills/verify/SKILL.md` provides a repeatable, fail-closed
+  offline verification tier (`ADI2_SEQ_PORT=200:0`, scratch `HOME`, PATH guard stubs, syntax and
+  `shellcheck`, both offline test suites, pre-Dev `--help` / bad-arg / `--json` checks, and privacy
+  grep) alongside a gated read-only hardware tier.
+
 ## Hardware and what it was tested on
 
 | | |
@@ -67,26 +131,89 @@ for a moment, and some apps (browsers, DAWs, games) need a restart afterwards to
 
 Check it can see the unit: `adi2 status`.
 
-## Use
+## How to use
+
+Command reference:
 
 ```bash
 adi2 dump [--json]                      every setting, decoded
-adi2 get [--json] line.source ph34.volume
+adi2 get [--json] scope.param [scope.param ...]
                                         one or more settings
-adi2 set line.source analog             change settings, read back; exit 1 if one did not take
+adi2 set [--force] scope.param value [scope.param value ...]
+                                        change settings, read back; exit 1 if one did not take
                                         (volume raises over 6 dB, or with the volume unknown, need --force)
 adi2 list [scope] [--json]              every parameter name and its allowed values (offline)
 adi2 watch                              print changes live (knob turns, other remotes)
 adi2 status [--json]                    lock, clock, sample rate, what is plugged in (JSON)
-adi2 preset load|save N                 the unit's own setup slots 1..9 (save overwrites the slot)
-adi2 raw F0 .. F7                       send raw SysEx, print the replies
+adi2 preset load|save 1..9              the unit's own setup slots 1..9 (save overwrites the slot)
+adi2 factory --yes                      factory reset (requires explicit --yes)
+adi2 raw F0 ... F7                      send raw SysEx, print the replies
+adi2 help [CMD]                         usage for a subcommand (same as CMD --help)
 ```
 
 Every subcommand accepts `-h` or `--help` (prints usage and exits 0 without opening MIDI), and
-rejects unknown flags or arguments with exit 2 before opening the ALSA sequencer.
+rejects unknown flags, wrong argument shapes, unknown `get`/`set` keys or invalid `set` values with
+exit 2 before opening the ALSA sequencer.
 
-Scopes: `input`, `line` (the rear XLR and TRS outputs), `ph12` (Phones 1/2), `ph34` (Phones 3/4),
-their EQs (`line_eq_l`, `ph12_eq_r`, ...), and `device`.
+Scopes: `input`, `input_eq_l`, `input_eq_r`, `line` (the rear XLR and TRS outputs), `line_eq_l`,
+`line_eq_r`, `ph12` (Phones 1/2), `ph12_eq_l`, `ph12_eq_r`, `ph34` (Phones 3/4), `ph34_eq_l`,
+`ph34_eq_r` and `device`.
+
+### Copy-paste examples
+
+Inspect status, read settings and dump state (read-only):
+
+```bash
+adi2 status                                         # lock, clock, sample rate, plugged jacks (JSON)
+adi2 status --json                                  # explicit --json flag (same JSON payload)
+adi2 get line.source ph34.volume                    # read one or more settings
+adi2 get --json device.basic_mode ph12.volume       # strict JSON output for scripts
+adi2 dump                                           # decode every setting on the unit
+adi2 dump --json                                    # full device dump as JSON
+adi2 list                                           # list every scope.param and allowed values (offline)
+adi2 list ph12 --json                               # list one scope as JSON (offline)
+```
+
+Change settings (writes to the unit and reads back to confirm):
+
+```bash
+adi2 set line.source analog                         # change one setting
+adi2 set ph12.mute on ph12.dim off                  # change multiple settings in one call
+adi2 set ph12.volume -25                            # change volume (within +6 dB guard)
+adi2 set --force ph12.volume -15                    # override the +6 dB volume guard explicitly
+adi2 preset load 1                                  # recall device preset slot 1 (1..9)
+adi2 watch                                          # stream live front-panel and remote changes
+```
+
+Work with named profiles:
+
+```bash
+adi2 profile list                                   # list user and bundled example profiles (offline)
+adi2 profile list --json                            # same list as strict JSON (offline)
+adi2 profile show usb --json                        # inspect a profile's settings as JSON (offline)
+adi2 profile load analog-to-line                    # apply a profile (basic_mode first, drift retry)
+adi2 profile save dj-stream --note "DJ mixer on line outs"
+                                                    # save routing and mode only (leaves levels alone)
+adi2 profile save night --with-levels --note "Quiet phones"
+                                                    # opt in to saving volumes, ref levels, mute and dim
+```
+
+Firmware read-back and dry-run inspection (no firmware writes or erases are ever sent):
+
+```bash
+# Offline request plan for flash read-back (no device access, no root)
+python3 -I tools/adi2_readback.py --groups A,B,C --plan
+
+# Offline firmware simulator help and dry-run packet log (no device access)
+python3 -I tools/adi2_flash.py --help
+python3 -I tools/adi2_flash.py extract              # unpacks cached RME archive from --cache
+python3 -I tools/adi2_flash.py dry-run --log /tmp/adi2-dryrun.tsv --fallback-rev 250
+python3 -I tools/adi2_flash.py compare /tmp/adi2-dump --json /tmp/adi2-compare.json
+
+# Read-only USB hardware inspection (requires root; reads only, never writes or erases)
+sudo python3 -I tools/adi2_fw.py --full             # running USB/FPGA, DSP and fallback BIOS revs
+sudo python3 -I tools/adi2_readback.py --groups A,B,C --out /tmp/adi2-dump --passes 2
+```
 
 ## Profiles: named setups for each job
 
@@ -181,8 +308,12 @@ Midi Through) points it at a virtual sequencer port in place of the device.
 ## Tests
 
 `python3 -I tools/test_adi2_cli.py` checks the safety rules (volume guard, profile validation and
-order, reconnect and drift retry) plus `--help` and `--json` CLI behavior against a fake device. It
-never opens MIDI. `python3 -I tools/test_adi2_flash.py` covers the firmware research tools.
+order, `basic_mode` reconnect and drift retry) plus pre-Dev validation, `--help` and `--json` CLI
+behavior against a fake device. It never opens MIDI. `python3 -I tools/test_adi2_flash.py` covers
+the firmware research tools, including AST no-write checks over `tools/adi2_flash.py`,
+`tools/adi2_readback.py` and `tools/adi2_fw.py`. For a full offline verification pass (syntax,
+`shellcheck`, both test suites, scratch-HOME install, dead-port sequencer guard and privacy grep),
+see `.claude/skills/verify/SKILL.md`.
 
 ## Uninstall
 
