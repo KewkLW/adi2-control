@@ -4,7 +4,7 @@ opens MIDI or touches a real unit. Never test volume guards with real writes.
 
     python3 -I tools/test_adi2_cli.py
 """
-import importlib.machinery, importlib.util, json, os, sys, tempfile, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, os, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 loader = importlib.machinery.SourceFileLoader("adi2", os.path.join(HERE, "..", "adi2"))
@@ -16,13 +16,27 @@ loader.exec_module(adi2)
 class Fake:
     """Remembers what was sent; read_all returns `state` (patched in per test)."""
     card = -1
-    def __init__(self): self.sent = []
+    def __init__(self, card=-1):
+        self.card = card
+        self.sent = []
+        self.closed = False
     def send(self, cmd, payload=()): self.sent.append((cmd, list(payload)))
-    def close(self): pass
+    def close(self): self.closed = True
+
+
+def _decoded_writes(dev):
+    out = []
+    for c, p in dev.sent:
+        if c == 0x02:
+            addr, idx, raw, chan = adi2.decode_container(*p)
+            sc, n, v = adi2.to_human(addr, idx, raw, chan)
+            out.append((f"{sc}.{n}", v))
+    return out
 
 
 def run(argv, state):
     fake = Fake()
+    orig_dev, orig_read = adi2.Dev, adi2.read_all
     adi2.Dev = lambda: fake
     adi2.read_all = lambda dev: (json.loads(json.dumps(state)), None)
     code = 0
@@ -30,6 +44,8 @@ def run(argv, state):
         adi2.main(argv)
     except SystemExit as e:
         code = e.code if isinstance(e.code, int) else 1
+    finally:
+        adi2.Dev, adi2.read_all = orig_dev, orig_read
     return code, [p for c, p in fake.sent if c == 0x02]
 
 
@@ -86,6 +102,186 @@ class ProfileLoad(unittest.TestCase):
             names.append(adi2.to_human(addr, idx, raw, chan)[1])
         self.assertEqual(names[:2], ["mute", "source"])  # mute on first, then routing, volume last
         self.assertEqual(names[2], "volume")
+
+
+class CliValidationBeforeDev(unittest.TestCase):
+    def setUp(self):
+        self._orig_dev = adi2.Dev
+        def boom():
+            raise AssertionError("Dev() must not be called for invalid commands or flags")
+        adi2.Dev = boom
+
+    def tearDown(self):
+        adi2.Dev = self._orig_dev
+
+    def test_unknown_commands_and_flags_exit_2_without_opening_dev(self):
+        cases = [
+            ["--typo"],
+            ["bogus"],
+            ["list", "--typo"],
+            ["list", "line", "extra"],
+            ["dump", "--typo"],
+            ["get"],
+            ["get", "--typo"],
+            ["get", "notascope"],
+            ["set"],
+            ["set", "--typo"],
+            ["set", "--typo", "1"],
+            ["set", "line.volume"],
+            ["status", "--typo"],
+            ["watch", "--typo"],
+            ["preset", "--typo"],
+            ["preset", "load", "99"],
+            ["factory"],
+            ["factory", "--typo"],
+            ["factory", "--yes", "--typo"],
+            ["raw"],
+            ["raw", "--typo"],
+            ["raw", "ZZ"],
+            ["raw", "100"],
+            ["profile"],
+            ["profile", "--typo"],
+            ["profile", "list", "--typo"],
+            ["profile", "load", "--typo"],
+            ["profile", "load", "p", "--extra"],
+            ["profile", "save", "p", "--typo"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                    adi2.main(argv)
+                self.assertEqual(cm.exception.code, 2, argv)
+                self.assertTrue(err.getvalue().strip(), argv)
+
+    def test_help_exits_zero_without_opening_dev(self):
+        for argv in ([], ["-h"], ["--help"], ["help"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                adi2.main(argv)
+            self.assertIn("adi2 dump", out.getvalue())
+
+
+class ProfileReconnectAndDrift(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._orig_profile_dir = adi2.PROFILE_DIR
+        self._orig_dev = adi2.Dev
+        self._orig_read = adi2.read_all
+        self._orig_sleep = adi2.time.sleep
+        self._orig_time = adi2.time.time
+        self._orig_usb_devnum = adi2.usb_devnum
+        adi2.PROFILE_DIR = self.tmp.name
+        adi2.time.sleep = lambda s: None
+
+    def tearDown(self):
+        adi2.PROFILE_DIR = self._orig_profile_dir
+        adi2.Dev = self._orig_dev
+        adi2.read_all = self._orig_read
+        adi2.time.sleep = self._orig_sleep
+        adi2.time.time = self._orig_time
+        adi2.usb_devnum = self._orig_usb_devnum
+        self.tmp.cleanup()
+
+    def write(self, name, settings):
+        with open(os.path.join(self.tmp.name, name + ".json"), "w") as f:
+            json.dump({"settings": settings}, f)
+
+    def test_profile_load_reconnects_after_basic_mode_change(self):
+        self.write("usbmode", {"device.basic_mode": "usb", "line.source": "usb1/2"})
+        dev1, dev2, dev3 = Fake(card=2), Fake(card=2), Fake(card=2)
+        dev_seq = iter([dev1, SystemExit("ADI-2 Pro MIDI port not found"), dev2, dev3])
+        def fake_dev():
+            nxt = next(dev_seq)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+        usb_seq = iter(["001/005", "001/005", "001/006"])
+        adi2.usb_devnum = lambda card: next(usb_seq, "001/006")
+        adi2.Dev = fake_dev
+
+        dev3_reads = iter([
+            {"device": {"basic_mode": "usb"}, "line": {"source": "analog"}},
+            {"device": {"basic_mode": "usb"}, "line": {"source": "usb1/2"}},
+        ])
+        def fake_read(dev):
+            if dev is dev1:
+                return {"device": {"basic_mode": "ad_da"}, "line": {"source": "analog"}}, None
+            if dev is dev2:
+                return None, None
+            if dev is dev3:
+                return next(dev3_reads), None
+            raise AssertionError("unexpected dev")
+        adi2.read_all = fake_read
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            adi2.main(["profile", "load", "usbmode"])
+
+        self.assertTrue(dev1.closed)
+        self.assertTrue(dev2.closed)
+        self.assertEqual(_decoded_writes(dev1), [("device.basic_mode", "usb")])
+        self.assertEqual(_decoded_writes(dev2), [])
+        self.assertEqual(_decoded_writes(dev3), [("line.source", "usb1/2")])
+
+    def test_reconnect_timeout_exits_and_closes_probed_devs(self):
+        old = Fake(card=-1)
+        probed = []
+        def fake_dev():
+            d = Fake(card=-1)
+            probed.append(d)
+            return d
+        clock = [0.0]
+        def fake_time():
+            clock[0] += 0.4
+            return clock[0]
+        adi2.Dev = fake_dev
+        adi2.time.time = fake_time
+        adi2.read_all = lambda dev: ({"device": {"basic_mode": "ad_da"}}, None)
+
+        with self.assertRaises(SystemExit) as cm:
+            adi2.reconnect(old, "usb", wait=1.0)
+        self.assertIn("did not come back", str(cm.exception))
+        self.assertTrue(old.closed)
+        self.assertTrue(probed and all(d.closed for d in probed))
+
+    def test_profile_load_drift_retry_recovers(self):
+        self.write("driftok", {"line.source": "analog", "ph12.source": "usb1/2"})
+        fake = Fake()
+        adi2.Dev = lambda: fake
+        reads = iter([
+            {"line": {"source": "auto"}, "ph12": {"source": "usb1/2"}},    # initial
+            {"line": {"source": "analog"}, "ph12": {"source": "auto"}},    # read-back 1: ph12 drifted
+            {"line": {"source": "analog"}, "ph12": {"source": "usb1/2"}},  # read-back 2: recovered
+        ])
+        adi2.read_all = lambda dev: (next(reads), None)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            adi2.main(["profile", "load", "driftok"])
+
+        self.assertEqual(_decoded_writes(fake), [
+            ("line.source", "analog"),
+            ("ph12.source", "usb1/2"),
+        ])
+        self.assertNotIn("did not take", out.getvalue())
+
+    def test_profile_load_persistent_drift_exits_1(self):
+        self.write("driftfail", {"line.source": "analog"})
+        fake = Fake()
+        adi2.Dev = lambda: fake
+        adi2.read_all = lambda dev: ({"line": {"source": "auto"}}, None)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+            adi2.main(["profile", "load", "driftfail"])
+        self.assertEqual(cm.exception.code, 1)
+        self.assertEqual(_decoded_writes(fake), [
+            ("line.source", "analog"),
+            ("line.source", "analog"),
+        ])
+        self.assertIn("<- did not take", out.getvalue())
 
 
 if __name__ == "__main__":

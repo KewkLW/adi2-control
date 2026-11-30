@@ -13,7 +13,7 @@ IOKit USB directly (see re/FINDINGS.md). Only the two reads the tool does at sta
 Never sends the write-side requests (0x18 wValue 2/3/0x33 = program/erase, 0x17, 0x21).
 Needs rw on /dev/bus/usb/BBB/DDD (run as root; no udev rule is shipped on purpose).
 """
-import ctypes, fcntl, glob, os, struct, sys, time
+import argparse, ctypes, fcntl, glob, os, struct, sys, time
 
 VID, PID = 0x2A39, 0x3FD2  # ADI-2 Pro
 USBDEVFS_CONTROL = 0xC0185500
@@ -67,8 +67,21 @@ def iface_driver(fd, iface):
     return arg[4:].split(b"\0")[0].decode()
 
 
-def main():
-    full = "--full" in sys.argv
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(
+        description=__doc__.split("\n")[0],
+        epilog="Read-only: never sends flash write or erase requests.",
+    )
+    ap.add_argument("--full", action="store_true",
+                    help="also read flash version page 0x17FF on vendor interface 3")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="hex-dump page 0x17FF (with --full)")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    full = args.full
     path = find_dev()
     fd = os.open(path, os.O_RDWR)
     try:
@@ -101,7 +114,7 @@ def main():
         for off, name in ((236, "fallback USB"), (244, "USB/FPGA"), (252, "DSP")):
             if len(page) >= off + 4:
                 print(f"  +{off:3d}  {name:12s} {struct.unpack_from('<I', page, off)[0]}")
-        if "-v" in sys.argv:
+        if args.verbose:
             for i in range(0, len(page), 16):
                 print(f"  {i:3d}  {page[i:i+16].hex(' ')}")
     finally:
