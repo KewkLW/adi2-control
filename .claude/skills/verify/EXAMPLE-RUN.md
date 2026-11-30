@@ -552,3 +552,13 @@ branch (this file included only after it was written, see the rerun below). The 
 serials of the devices on the machine, the RME's included; 17 values) is kept outside the repo and
 appears here as `<private-patterns>`. The repo owner's public handle is left out of that list: it is
 in LICENSE and in the README clone URL on purpose.
+
+After this file was written and committed the block was run twice more on the final tree (same
+command): 72 PASS, `OFFLINE TIER GREEN` and `block exit 0` both times, with 7a to 7e all exiting 1
+over every file, this one included. The full private list, the owner's handle added back, was also
+grepped over the two files of this skill:
+
+```text
+$ git grep -n -i -I -F -f <private-patterns-with-handle> -- .claude/skills/verify/
+exit 1
+```
