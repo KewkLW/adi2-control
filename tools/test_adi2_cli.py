@@ -210,6 +210,95 @@ class CliValidationBeforeDev(unittest.TestCase):
                 self.assertEqual(cm.exception.code, 2, argv)
                 self.assertTrue(err.getvalue().strip(), argv)
 
+    def test_unknown_keys_in_get_and_set_exit_2_before_dev(self):
+        cases = [
+            (["get", "nosuch.param"], "unknown scope nosuch"),
+            (["get", "--json", "nosuch.param"], "unknown scope nosuch"),
+            (["get", "ph12.nosuch"], "unknown param ph12.nosuch"),
+            (["get", "ph12.volume", "nosuch.param"], "unknown scope nosuch"),
+            (["get", "ph12.volume", "ph12.nosuch"], "unknown param ph12.nosuch"),
+            (["get", "ph12."], "unknown param ph12."),
+            (["get", ".volume"], "unknown scope"),
+            (["set", "nosuch.param", "1"], "unknown scope nosuch"),
+            (["set", "ph12.nosuch", "1"], "unknown param ph12.nosuch"),
+            (["set", "notakey", "1"], "bad key"),
+            (["set", "ph12.volume", "-20", "nosuch.param", "1"], "unknown scope nosuch"),
+            (["set", "device.sample_rate", "48k"], "display only"),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                    adi2.main(argv)
+                self.assertEqual(cm.exception.code, 2, argv)
+                msg = err.getvalue().strip()
+                self.assertIn(expected, msg, argv)
+                self.assertNotIn("Traceback", msg, argv)
+
+    def test_invalid_values_in_set_exit_2_before_dev_without_traceback(self):
+        cases = [
+            # float params
+            (["set", "ph12.volume", "abc"], "invalid number"),
+            (["set", "ph12.volume", ""], "invalid number"),
+            (["set", "ph12.volume", "db"], "invalid number"),
+            (["set", "ph12.volume", "nan"], "invalid number"),
+            (["set", "ph12.volume", "inf"], "invalid number"),
+            (["set", "ph12.volume", "-inf"], "invalid number"),
+            (["set", "ph12.volume", "1db2"], "invalid number"),
+            (["set", "ph12.volume", "99999"], "out of range"),
+            (["set", "line.balance", "nope"], "invalid number"),
+            (["set", "ph12.volume", "-20", "line.balance", "abc"], "invalid number"),
+            # enum params
+            (["set", "ph12.mute", "maybe"], "not in"),
+            (["set", "line.source", "bogus"], "not in"),
+            (["set", "line.source", "-1"], "not in"),
+            (["set", "line.source", "99"], "not in"),
+            (["set", "ph12.crossfeed", "6"], "not in"),
+            # hz params
+            (["set", "line_eq_l.b1_freq", "abc"], "invalid frequency"),
+            (["set", "line_eq_l.b1_freq", ""], "invalid frequency"),
+            (["set", "line_eq_l.b1_freq", "hz"], "invalid frequency"),
+            (["set", "line_eq_l.b1_freq", "khz"], "invalid frequency"),
+            (["set", "line_eq_l.b1_freq", "nan"], "invalid frequency"),
+            (["set", "line_eq_l.b1_freq", "inf"], "invalid frequency"),
+            (["set", "line_eq_l.b1_freq", "-100"], "out of range"),
+            (["set", "line_eq_l.b1_freq", "99999"], "out of range"),
+            # raw int params
+            (["set", "device.ir5", "abc"], "invalid integer"),
+            (["set", "device.ir5", ""], "invalid integer"),
+            (["set", "device.ir5", "-1"], "out of range"),
+            (["set", "device.ir5", "99999"], "out of range"),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                    adi2.main(argv)
+                self.assertEqual(cm.exception.code, 2, argv)
+                msg = err.getvalue().strip()
+                self.assertIn(expected, msg, argv)
+                self.assertNotIn("Traceback", msg, argv)
+
+    def test_valid_value_parsing_and_readonly_get(self):
+        self.assertEqual(adi2.canon("ph12.volume", "-20.5")[3], -20.5)
+        self.assertEqual(adi2.canon("ph12.volume", "-20dB")[3], -20.0)
+        self.assertEqual(adi2.canon("ph12.mute", "on")[3], "on")
+        self.assertEqual(adi2.canon("line_eq_l.b1_freq", "100hz")[3], 100)
+        self.assertEqual(adi2.canon("line_eq_l.b1_freq", "2.5k")[3], 2500)
+        self.assertEqual(adi2.canon("line_eq_l.b1_freq", "10kHz")[3], 10000)
+        self.assertEqual(adi2.canon("device.ir5", "0x10")[3], 16)
+
+        orig_read = adi2.read_all
+        adi2.Dev = lambda: Fake()
+        adi2.read_all = lambda dev: ({"device": {"sample_rate": "48k"}}, None)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                adi2.main(["get", "device.sample_rate"])
+            self.assertEqual(out.getvalue().strip(), "device.sample_rate = 48k")
+        finally:
+            adi2.read_all = orig_read
+
 
 class JsonOutputOfflineAndMocked(unittest.TestCase):
     def setUp(self):
