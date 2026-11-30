@@ -24,7 +24,7 @@ ADI-2 Pro and ADI-2/4 Pro SE/EX"). Stdlib + libasound (ctypes), talks to the ALS
 
 Pass -h / --help to any subcommand for usage (exits 0 without opening MIDI).
 """
-import ctypes, ctypes.util, json, os, re, select, sys, time
+import ctypes, ctypes.util, json, math, os, re, select, sys, time
 
 VENDOR = [0x00, 0x20, 0x0D]
 DEV_ID = 0x72  # ADI-2 Pro
@@ -155,30 +155,68 @@ def to_human(addr, idx, raw12, chan):
         return scope, name, round(v * kind, 2)
     return scope, name, v
 
+def resolve_key(key):
+    """Validate scope.param against SCOPES; return (scope, name, addr, idx, kind) or exit 2."""
+    if not isinstance(key, str) or "." not in key:
+        _usage(f"bad key {key!r}: use scope.param")
+    sc, n = key.split(".", 1)
+    if sc not in SCOPES:
+        _usage(f"unknown scope {sc}; scopes: {', '.join(SCOPES)}")
+    addr, table = SCOPES[sc]
+    hit = [(i, k) for i, (name, k) in table.items() if name == n]
+    if not hit:
+        _usage(f"unknown param {sc}.{n}  (try: adi2 list {sc})")
+    idx, kind = hit[0]
+    return sc, n, addr, idx, kind
+
 def from_human(scope, name, text):
+    if scope not in SCOPES:
+        _usage(f"unknown scope {scope}; scopes: {', '.join(SCOPES)}")
     addr, table = SCOPES[scope]
     hit = [(i, k) for i, (n, k) in table.items() if n == name]
     if not hit:
-        sys.exit(f"unknown param {scope}.{name}  (try: adi2 list {scope})")
+        _usage(f"unknown param {scope}.{name}  (try: adi2 list {scope})")
     idx, kind = hit[0]
     if (scope, name) in READONLY:
-        sys.exit(f"{scope}.{name} is display only")
-    t = str(text).lower()
+        _usage(f"{scope}.{name} is display only")
+    t = str(text).strip().lower()
     if isinstance(kind, list):
         if t in ("on", "true", "yes") and kind == onoff(): v = 1
         elif t in ("off", "false", "no") and kind == onoff(): v = 0
         elif t in [k.lower() for k in kind]: v = [k.lower() for k in kind].index(t)
         elif re.fullmatch(r"-?\d+", t) and 0 <= int(t) < len(kind) and t not in kind: v = int(t)
-        else: sys.exit(f"{scope}.{name}: '{text}' not in {kind}")
+        else: _usage(f"{scope}.{name}: '{text}' not in {kind}")
         raw = v & 0xFFF
     elif kind == "hz":
-        f = int(float(t.rstrip("hz").rstrip("k") or 0) * (1000 if t.endswith("k") or t.endswith("khz") else 1))
+        m = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(khz|hz|k)?", t)
+        if not m:
+            _usage(f"{scope}.{name}: invalid frequency {text!r} (expected Hz, e.g. 100, 100hz, 2.5k)")
+        num = float(m.group(1))
+        unit = m.group(2) or ""
+        f = int(num * (1000 if unit in ("k", "khz") else 1))
+        if f < 0 or f > 20470:
+            _usage(f"{scope}.{name}: frequency {text!r} out of range (0..20470 Hz)")
         raw = (0x800 | round(f / 10)) if f > 2047 else f
     elif isinstance(kind, float):
-        v = round(float(t.replace("db", "")) / kind)
+        s = t[:-2].strip() if t.endswith("db") else t
+        try:
+            val = float(s)
+        except ValueError:
+            _usage(f"{scope}.{name}: invalid number {text!r}")
+        if not math.isfinite(val):
+            _usage(f"{scope}.{name}: invalid number {text!r}")
+        v = round(val / kind)
+        if not -2048 <= v <= 2047:
+            _usage(f"{scope}.{name}: value {text!r} out of range")
         raw = v & 0xFFF
     else:
-        raw = int(t, 0) & 0xFFF
+        try:
+            v = int(t, 0)
+        except ValueError:
+            _usage(f"{scope}.{name}: invalid integer {text!r}")
+        if not 0 <= v <= 0x7FF:
+            _usage(f"{scope}.{name}: integer {text!r} out of range (0..2047)")
+        raw = v & 0xFFF
     return addr, idx, raw, kind
 
 # ---------------------------------------------------------------- MIDI I/O (ALSA sequencer)
@@ -485,9 +523,7 @@ def reconnect(old, want_mode, wait=20.0):
 
 def canon(key, value):
     """Validate scope.param and value, return (addr, idx, raw, canonical value as dump shows it)."""
-    if not isinstance(key, str) or "." not in key: sys.exit(f"bad key {key!r}: use scope.param")
-    sc, n = key.split(".", 1)
-    if sc not in SCOPES: sys.exit(f"unknown scope {sc}; scopes: {', '.join(SCOPES)}")
+    sc, n, _, _, _ = resolve_key(key)
     if isinstance(value, bool): value = "on" if value else "off"
     addr, idx, raw, _ = from_human(sc, n, str(value))
     return addr, idx, raw, to_human(addr, idx, raw, addr != 12)[2]
@@ -718,6 +754,8 @@ def main(argv):
         get_keys = [a for a in args if a != "--json"]
         if not get_keys or any(a.startswith("-") or "." not in a for a in get_keys):
             _usage(CMD_USAGE["get"])
+        for k in get_keys:
+            resolve_key(k)
     elif cmd == "set":
         force = "--force" in args
         rest = [a for a in args if a != "--force"]
