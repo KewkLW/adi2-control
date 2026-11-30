@@ -36,7 +36,7 @@ The hardware tier adds read only proof against the real unit, and only when you 
 
 Opens no MIDI port, no USB device, plays nothing, needs no sudo, network or device, writes nothing
 to the real HOME. Needs `shellcheck` (step 2 fails without it), alsa-lib and the ALSA sequencer
-(`/dev/snd/seq`; steps 4i and 4j open it to reach the dead port). It passes the same on a machine with
+(`/dev/snd/seq`; steps 4i, 4V `get` and 4J5 open it to reach the dead port). It passes the same on a machine with
 the RME plugged in and on one without it:
 
 - It exports `ADI2_SEQ_PORT=200:0` for every step. That is `adi2`'s test hook for the sequencer
@@ -53,16 +53,26 @@ the RME plugged in and on one without it:
 
 | Command (run as `$W/<path>`) | Safe here | Never in this tier |
 |---|---|---|
-| `adi2` | `--help`, `list [scope]`, `profile list`, `profile show NAME`, a bad profile name (exit 1, before the device), `dump` against the dead port (exit 1) | `status`, `dump`, `get`, `watch`, `profile save` on a real port; `set`, `profile load`, `preset`, `factory`, `raw` anywhere |
+| `adi2` | `--help`; `-h`/`--help` on any subcommand or profile action and `help CMD` (exit 0, before the device); `list [scope] [--json]`, `profile list [--json]`, `profile show NAME [--json]`; an unknown command or flag, and a wrong argument shape for any command (missing or extra arguments, unknown option, out of range preset, non hex `raw` byte: exit 2, before the device); an unknown `set` scope or a bad profile name (exit 1, before the device); `dump [--json]` and a well formed `get` key, known or not, against the dead port only (exit 1) | `status`, `dump`, `get`, `watch`, `profile save` on a real port; `set`, `profile load`, `preset`, `factory`, `raw` anywhere |
 | `install.sh` | `--help`; a plain run with HOME, `XDG_BIN_HOME` and `XDG_CONFIG_HOME` in scratch | `--pipewire`, `--restart`, any run on the real HOME |
 | `tools/adi2_readback.py` | `--groups A,B,C --plan`, an unknown group (exit 1) | any run without `--plan` (opens the device, needs root) |
 | `tools/adi2_flash.py` | `--help` | `fetch` (network); `extract`, `dry-run`, `compare` are covered by its test file |
 | `tools/adi2_fw.py` | nothing (no help mode: every run opens the device) | any run |
 | `tools/test_adi2_cli.py`, `tools/test_adi2_flash.py` | `python3 -I` as is | |
 
-`adi2` builds its device connection before it rejects an unknown command, so an unknown command or
-flag also ends at the dead port (exit 1, `cannot connect`), not at a usage line. Step 4j records
-that; never run an unknown `adi2` command without the `ADI2_SEQ_PORT` guard.
+`adi2` checks the shape of its arguments before it builds the device connection (`Dev()`): an
+unknown command or flag, or a wrong argument shape (missing or extra arguments, an unknown option,
+a preset outside 1..9, a `raw` byte that is not hex) print a usage line and exit 2 without opening
+the ALSA sequencer, and `-h`/`--help` on any subcommand prints its usage and exits 0 the same way, even when
+the other arguments name a write (`set ph12.volume 0 --help`). Step 4j and the 4H and 4U steps
+check exactly that: the right exit code, the usage text, and no `200:0` or `cannot` in the output
+(any path that reached the sequencer would end at the dead port and print `port 200:0`). Not every
+bad argument stops there: `set` checks its keys and values before the device too (an unknown scope
+exits 1, step 4V), but `get` only checks that each key has the `scope.param` shape, so a well formed
+unknown key (`get nosuch.param`) opens the sequencer and ends at the dead port (exit 1, step 4V).
+Keep the
+`ADI2_SEQ_PORT` guard on every `adi2` run anyway: if a regression moved `Dev()` ahead of the
+argument checks, the guard is what keeps it off the unit.
 
 ### The block
 
@@ -137,6 +147,25 @@ want=$1; shift; o=$("$@" 2>&1); r=$?; echo "command exit $r"; printf '%s\n' "$o"
 case "$o" in *"$want"*) exit 0 ;; *) echo "missing: $want"; exit 3 ;; esac
 EOS
 chmod +x "$S/expect"; X="$S/expect"
+# $S/nodev CODE TEXT cmd...: exit 0 only when cmd exits CODE, prints TEXT, and never got near the
+# sequencer (no "200:0" and no "cannot" in its output; the dead port would print both)
+cat >"$S/nodev" <<'EOS'
+#!/bin/sh
+code=$1 want=$2; shift 2; o=$("$@" 2>&1); r=$?; echo "command exit $r"; printf '%s\n' "$o"
+[ "$r" = "$code" ] || { echo "wrong exit: $r, want $code"; exit 3; }
+case "$o" in *"$want"*) ;; *) echo "missing: $want"; exit 3 ;; esac
+case "$o" in *200:0*|*cannot*) echo "reached the sequencer"; exit 3 ;; esac
+exit 0
+EOS
+# $S/isjson KEY cmd...: exit 0 only when cmd exits 0, its stdout is one JSON value and KEY is in it
+cat >"$S/isjson" <<'EOS'
+#!/bin/sh
+want=$1; shift; o=$("$@"); r=$?; echo "command exit $r"
+[ "$r" = 0 ] || exit 3
+printf '%s' "$o" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print("json", type(d).__name__, len(d), "items")' || { echo "not JSON"; exit 3; }
+case "$o" in *"$want"*) exit 0 ;; *) echo "missing: $want"; exit 3 ;; esac
+EOS
+chmod +x "$S/nodev" "$S/isjson"; N="$S/nodev"; JS="$S/isjson"
 cd "$W" || exit 1
 mapfile -t SH < <(git ls-files | while read -r f; do [ -f "$f" ] && head -1 "$f" | grep -qE '^#!.*(bash|/sh)' && echo "$f"; done)
 mapfile -t PY < <(git ls-files | while read -r f; do [ -f "$f" ] && { [[ $f == *.py ]] || head -1 "$f" | grep -qE '^#!.*python'; } && echo "$f"; done)
@@ -161,7 +190,7 @@ step "4f adi2 profile show analog-to-line" 0 "${GH[@]}" "$X" "device.basic_mode"
 step "4g adi2 profile show no-such (expect 1)" 1 "${GH[@]}" "$W/adi2" profile show no-such
 step "4h adi2 profile load a/b (bad name, before the device)" 0 "${GH[@]}" "$X" "bad profile name" "$W/adi2" profile load a/b
 step "4i adi2 dump (dead port, expect cannot connect)" 0 "${GH[@]}" "$X" "port 200:0" "$W/adi2" dump
-step "4j adi2 --no-such-flag (reaches the dead port)" 0 "${GH[@]}" "$X" "port 200:0" "$W/adi2" --no-such-flag
+step "4j adi2 --no-such-flag (expect 2, before the sequencer)" 0 "${GH[@]}" "$N" 2 "unknown command --no-such-flag" "$W/adi2" --no-such-flag
 step "4k install.sh --help"             0 "${GH[@]}" "$X" "--pipewire" "$W/install.sh" --help
 step "4l install.sh --bogus (expect 2)" 2 "${GH[@]}" "$W/install.sh" --bogus
 step "4m install.sh (scratch HOME)"     0 "${GH[@]}" "$X" "linked" "$W/install.sh"
@@ -171,6 +200,44 @@ step "4p adi2_readback.py --plan"       0 "${GH[@]}" "$X" "0x0001" python3 -I "$
 step "4q readback plan: no OUT but 0x40/0x18/0x0001 (expect 1)" 1 sh -c 'python3 -I "$1" --groups A,B,C --plan | grep "^OUT" | grep -vE "^OUT[[:space:]]+0x40[[:space:]]+0x18[[:space:]]+0x0001[[:space:]]"' _ "$W/tools/adi2_readback.py"
 step "4r adi2_readback.py --groups X (expect 1)" 1 "${GH[@]}" python3 -I "$W/tools/adi2_readback.py" --groups X --plan
 step "4s adi2_flash.py --help"          0 "${GH[@]}" "$X" "dry-run" python3 -I "$W/tools/adi2_flash.py" --help
+# 4H subcommand help: usage on stdout, exit 0, before the sequencer (also when the rest names a write)
+for c in dump get set status watch list preset factory raw profile; do
+  step "4H adi2 $c --help" 0 "${GH[@]}" "$N" 0 "usage: adi2 $c" "$W/adi2" "$c" --help
+done
+for c in list show save load; do
+  step "4H adi2 profile $c -h" 0 "${GH[@]}" "$N" 0 "usage: adi2 profile $c" "$W/adi2" profile "$c" -h
+done
+step "4H adi2 help set"                  0 "${GH[@]}" "$N" 0 "usage: adi2 set" "$W/adi2" help set
+step "4H adi2 help profile load"         0 "${GH[@]}" "$N" 0 "usage: adi2 profile load" "$W/adi2" help profile load
+step "4H adi2 set ph12.volume 0 --help"  0 "${GH[@]}" "$N" 0 "usage: adi2 set" "$W/adi2" set ph12.volume 0 --help
+step "4H adi2 profile load usb --help"   0 "${GH[@]}" "$N" 0 "usage: adi2 profile load" "$W/adi2" profile load usb --help
+step "4H adi2 factory --yes --help"      0 "${GH[@]}" "$N" 0 "usage: adi2 factory" "$W/adi2" factory --yes --help
+# 4U bad arguments: usage on stderr, exit 2, before the sequencer
+step "4U adi2 frobnicate"                0 "${GH[@]}" "$N" 2 "unknown command frobnicate" "$W/adi2" frobnicate
+step "4U adi2 help nosuch"               0 "${GH[@]}" "$N" 2 "unknown command nosuch" "$W/adi2" help nosuch
+step "4U adi2 dump --bogus"              0 "${GH[@]}" "$N" 2 "usage: adi2 dump" "$W/adi2" dump --bogus
+step "4U adi2 status --json --bogus"     0 "${GH[@]}" "$N" 2 "usage: adi2 status" "$W/adi2" status --json --bogus
+step "4U adi2 get --json (no key)"       0 "${GH[@]}" "$N" 2 "usage: adi2 get" "$W/adi2" get --json
+step "4U adi2 set ph12.volume (no value)" 0 "${GH[@]}" "$N" 2 "usage: adi2 set" "$W/adi2" set ph12.volume
+step "4U adi2 set --bogus 1"             0 "${GH[@]}" "$N" 2 "usage: adi2 set" "$W/adi2" set --bogus 1
+step "4U adi2 watch --json"              0 "${GH[@]}" "$N" 2 "usage: adi2 watch" "$W/adi2" watch --json
+step "4U adi2 preset load 10"            0 "${GH[@]}" "$N" 2 "usage: adi2 preset" "$W/adi2" preset load 10
+step "4U adi2 factory (no --yes)"        0 "${GH[@]}" "$N" 2 "factory --yes" "$W/adi2" factory
+step "4U adi2 raw zz"                    0 "${GH[@]}" "$N" 2 "usage: adi2 raw" "$W/adi2" raw zz
+step "4U adi2 list --bogus"              0 "${GH[@]}" "$N" 2 "usage: adi2 list" "$W/adi2" list --bogus
+step "4U adi2 list nosuch"               0 "${GH[@]}" "$N" 2 "unknown scope nosuch" "$W/adi2" list nosuch
+step "4U adi2 profile list --bogus"      0 "${GH[@]}" "$N" 2 "usage: adi2 profile list" "$W/adi2" profile list --bogus
+step "4U adi2 profile load (no name)"    0 "${GH[@]}" "$N" 2 "usage: adi2 profile load" "$W/adi2" profile load
+step "4U adi2 profile save x --bogus"    0 "${GH[@]}" "$N" 2 "unknown option --bogus" "$W/adi2" profile save x --bogus
+# 4V where the pre-device checks end: set validates keys first (exit 1), get does not (dead port)
+step "4V adi2 set nosuch.param 1 (expect 1, before the sequencer)" 0 "${GH[@]}" "$N" 1 "unknown scope nosuch" "$W/adi2" set nosuch.param 1
+step "4V adi2 get nosuch.param (well formed, reaches the dead port)" 0 "${GH[@]}" "$X" "port 200:0" "$W/adi2" get nosuch.param
+# 4J offline --json: stdout parses as JSON and holds the expected key; dump --json still needs the device
+step "4J1 adi2 list --json"              0 "${GH[@]}" "$JS" '"device"' "$W/adi2" list --json
+step "4J2 adi2 list ph12 --json"         0 "${GH[@]}" "$JS" '"volume"' "$W/adi2" list ph12 --json
+step "4J3 adi2 profile list --json"      0 "${GH[@]}" "$JS" '"name": "usb"' "$W/adi2" profile list --json
+step "4J4 adi2 profile show usb --json"  0 "${GH[@]}" "$JS" '"settings"' "$W/adi2" profile show usb --json
+step "4J5 adi2 dump --json (dead port, expect cannot connect)" 0 "${GH[@]}" "$X" "port 200:0" "$W/adi2" dump --json
 # 5 nothing in the scratch HOME outside what install.sh links
 step "5 scratch HOME holds only the adi2 link" 0 sh -c 'out=$(cd "$1" && find . \( -type f -o -type l \) ! -path ./.local/bin/adi2); [ -z "$out" ] || { echo "$out"; exit 1; }' _ "$S/home"
 # 6 nothing that plays audio, reaches the device or changes the system was called
@@ -266,7 +333,8 @@ note that allows that exact run.
   (`<worktree>/adi2`, never a real home path).
 - The offline block's output, both runs: every step with its `exit N`, the summary and
   `OFFLINE TIER GREEN`. `EXAMPLE-RUN.md` next to this file shows a recorded passing run. Name the
-  steps expected to be non zero (4g and 4r exit 1, 4l exits 2, 4q and 7a to 7e exit 1 for no hit) and why.
+  steps expected to be non zero (4g and 4r exit 1, 4l exits 2, 4q and 7a to 7e exit 1 for no hit) and why,
+  and that 4j and every 4U step show `command exit 2` with no `200:0`, every 4H step `command exit 0`.
 - The merge gate's last line (`VERIFY GREEN`).
 - The hardware tier: either "not run: not the device holder" (or "unit not detected"), or the
   holder note, both dumps' comparison and the exit of every command.
