@@ -222,7 +222,13 @@ def load_images(out_dir, fpga_ver, dsp_ver):
     imgs = {}
     for kind, (v, n, sec, h) in want.items():
         p = os.path.join(out_dir, f"adi2pro_{kind}_{v}.bin")
-        d = open(p, "rb").read()
+        try:
+            with open(p, "rb") as f:
+                d = f.read()
+        except FileNotFoundError:
+            sys.exit(f"{p}: missing extracted image for FPGA {fpga_ver} / DSP {dsp_ver}; run fetch and extract first")
+        except OSError as e:
+            sys.exit(f"{p}: cannot read image ({e})")
         if len(d) != n or sha256(d) != h:
             sys.exit(f"{p}: size/hash differs from the pinned image; run extract again")
         imgs[kind] = (d, sec, v)

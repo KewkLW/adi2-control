@@ -5,11 +5,12 @@ python3 -I tools/test_adi2_flash.py [-v]
 Image tests use ADI2_FUT_CACHE (default ~/.cache/adi2-control/fut) when the extracted images are
 there, else synthetic data. Nothing here opens a device.
 """
-import ast, os, struct, sys, tempfile, unittest
+import ast, contextlib, io, os, struct, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)  # explicit: -I drops the script dir
 import adi2_flash as F      # noqa: E402
+import adi2_fw as FW        # noqa: E402
 import adi2_readback as R   # noqa: E402
 
 CACHE = os.environ.get("ADI2_FUT_CACHE") or os.path.expanduser("~/.cache/adi2-control/fut")
@@ -202,6 +203,130 @@ class Compare(unittest.TestCase):
         self.assertTrue(rep["A"]["image_match"])  # pass 1 is compared with the image
         self.assertEqual(rep["C"]["version_dwords"], dict(fallback=250, fpga=267, dsp=128))
         self.assertEqual(rep["C"]["other_non_ff"], 0)
+
+
+class FwReaderCanOnlyRead(unittest.TestCase):
+    ALLOWED_IOCTL_FUNCS = {"ctrl", "bulk_in", "iface_driver", "main"}
+    ALLOWED_CTRL_CALLS = {
+        (0x40, 0x18, 0x0001, 0x17FF, 0),  # vendor OUT flash READ page 0x17FF, 0-byte data stage
+        (0xC0, 0x19, 0, 0, 4),            # vendor IN busy poll
+    }
+
+    def setUp(self):
+        self.t = _tree("adi2_fw.py")
+        self.funcs = {n.name: n for n in ast.walk(self.t) if isinstance(n, ast.FunctionDef)}
+
+    def _ioctl_calls(self, node):
+        return [c for c in ast.walk(node) if isinstance(c, ast.Call)
+                and isinstance(c.func, ast.Attribute) and c.func.attr == "ioctl"]
+
+    def test_ioctl_only_in_known_functions(self):
+        all_ioctls = self._ioctl_calls(self.t)
+        func_ioctls = []
+        for name, fn in self.funcs.items():
+            calls = self._ioctl_calls(fn)
+            if calls:
+                self.assertIn(name, self.ALLOWED_IOCTL_FUNCS, name)
+                func_ioctls.extend(calls)
+        self.assertEqual(len(all_ioctls), len(func_ioctls), "module-level ioctl found")
+        for c in self._ioctl_calls(self.funcs["main"]):
+            self.assertIn(c.args[1].id, {"USBDEVFS_CLAIMINTERFACE", "USBDEVFS_RELEASEINTERFACE"})
+        self.assertEqual(self._ioctl_calls(self.funcs["iface_driver"])[0].args[1].id, "USBDEVFS_GETDRIVER")
+        self.assertEqual(self._ioctl_calls(self.funcs["ctrl"])[0].args[1].id, "USBDEVFS_CONTROL")
+        self.assertEqual(self._ioctl_calls(self.funcs["bulk_in"])[0].args[1].id, "USBDEVFS_BULK")
+
+    def test_ctrl_calls_are_readonly_constants(self):
+        # only ctrl() may pack a control setup packet
+        for name, fn in self.funcs.items():
+            packs = [c for c in ast.walk(fn) if isinstance(c, ast.Call)
+                     and isinstance(c.func, ast.Attribute) and c.func.attr == "pack"
+                     and isinstance(c.args[0], ast.Constant) and c.args[0].value.startswith("<BBHHH")]
+            if name == "ctrl":
+                self.assertEqual(len(packs), 1)
+            else:
+                self.assertFalse(packs, name)
+        # ctrl_u32 only issues vendor IN (0xC0)
+        u32_calls = [c for c in ast.walk(self.funcs["ctrl_u32"])
+                     if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "ctrl"]
+        self.assertEqual(len(u32_calls), 1)
+        self.assertIsInstance(u32_calls[0].args[1], ast.Constant)
+        self.assertEqual(u32_calls[0].args[1].value, 0xC0)
+        # every other call to ctrl() or ctrl_u32() uses only the exact read-only constants
+        for name, fn in self.funcs.items():
+            if name == "ctrl_u32":
+                continue
+            for c in ast.walk(fn):
+                if not (isinstance(c, ast.Call) and isinstance(c.func, ast.Name)):
+                    continue
+                if c.func.id == "ctrl":
+                    self.assertGreaterEqual(len(c.args), 6, ast.dump(c))
+                    vals = tuple(a.value for a in c.args[1:6] if isinstance(a, ast.Constant))
+                    self.assertEqual(len(vals), 5, f"non-constant ctrl() args in {name}")
+                    self.assertIn(vals, self.ALLOWED_CTRL_CALLS, f"disallowed ctrl() {vals} in {name}")
+                elif c.func.id == "ctrl_u32":
+                    self.assertIsInstance(c.args[1], ast.Constant)
+                    self.assertIn(c.args[1].value, {0x1C, 0x19}, f"disallowed ctrl_u32() in {name}")
+
+    def test_bulk_is_in_only(self):
+        self.assertEqual(FW.EP_IN, 0x88)
+        for name, fn in self.funcs.items():
+            for c in self._ioctl_calls(fn):
+                if isinstance(c.args[1], ast.Name) and c.args[1].id == "USBDEVFS_BULK":
+                    self.assertEqual(name, "bulk_in")
+            for c in ast.walk(fn):
+                if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "bulk_in":
+                    ep = c.args[1]
+                    if isinstance(ep, ast.Name):
+                        self.assertEqual(ep.id, "EP_IN")
+                    else:
+                        self.assertIsInstance(ep, ast.Constant)
+                        self.assertEqual(ep.value, 0x88)
+        with open(os.path.join(HERE, "adi2_fw.py")) as f:
+            src = f.read()
+        self.assertNotIn("0x09", src)
+
+    def test_cli_help_and_unknown_flag_no_usb(self):
+        orig_find, orig_open = FW.find_dev, FW.os.open
+        def boom(*a, **kw):
+            raise AssertionError("must not touch USB")
+        FW.find_dev = boom
+        FW.os.open = boom
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as cm:
+                FW.main(["--help"])
+            self.assertEqual(cm.exception.code, 0)
+            self.assertIn("--full", out.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as cm:
+                FW.main(["--typo"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("unrecognized", err.getvalue())
+        finally:
+            FW.find_dev, FW.os.open = orig_find, orig_open
+
+        p_help = subprocess.run([sys.executable, "-I", os.path.join(HERE, "adi2_fw.py"), "--help"],
+                                capture_output=True, text=True)
+        self.assertEqual(p_help.returncode, 0)
+        self.assertIn("--full", p_help.stdout)
+        p_bad = subprocess.run([sys.executable, "-I", os.path.join(HERE, "adi2_fw.py"), "--typo"],
+                               capture_output=True, text=True)
+        self.assertEqual(p_bad.returncode, 2)
+        self.assertIn("unrecognized", p_bad.stderr)
+
+
+class DryRunMissingImages(unittest.TestCase):
+    def test_dry_run_missing_images_clean_error_no_traceback(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "dry.tsv")
+            p = subprocess.run(
+                [sys.executable, "-I", os.path.join(HERE, "adi2_flash.py"),
+                 "--cache", d, "dry-run", "--log", log, "--fallback-rev", "250"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            self.assertNotIn("Traceback", p.stderr)
+            self.assertNotIn("Traceback", p.stdout)
+            self.assertIn("missing extracted image", p.stderr)
+            self.assertFalse(os.path.exists(log))
 
 
 if __name__ == "__main__":

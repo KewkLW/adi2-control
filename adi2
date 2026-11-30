@@ -507,10 +507,15 @@ def load_json(path):
     except (OSError, ValueError) as e:
         sys.exit(f"{path}: not a usable profile ({e})")
 
+def _usage(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
 def profile_cmd(args):
     usage = "usage: adi2 profile list | show NAME | save NAME [--with-levels] [--note TEXT] [scope.param ...] | load NAME"
-    if not args or args[0] not in ("list", "show", "save", "load"): sys.exit(usage)
+    if not args or args[0] not in ("list", "show", "save", "load"): _usage(usage)
     if args[0] == "list":
+        if len(args) > 1: _usage(usage)
         seen = set()
         for where, d in (("", PROFILE_DIR), ("example", EXAMPLE_DIR)):
             if not os.path.isdir(d): continue
@@ -523,7 +528,8 @@ def profile_cmd(args):
                     note = "(unreadable JSON)"
                 print(f"{f[:-5]:16} {'(' + where + ') ' if where else ''}{note}")
         return
-    if len(args) < 2 or args[1].startswith(("-", ".")): sys.exit(usage)
+    if len(args) < 2 or args[1].startswith(("-", ".")): _usage(usage)
+    if args[0] in ("show", "load") and len(args) > 2: _usage(usage)
     name = args[1]
     path = profile_path(name, write=args[0] == "save")
     if args[0] == "show":
@@ -538,15 +544,20 @@ def profile_cmd(args):
             if a == "--with-levels": levels = True
             elif a.startswith("--note="): note = a.split("=", 1)[1]
             elif a == "--note":
-                if not rest: sys.exit("--note needs a text")
+                if not rest: _usage("--note needs a text")
                 note = rest.pop(0)
-            elif a.startswith("-"): sys.exit(f"unknown option {a}\n{usage}")
+            elif a.startswith("-"): _usage(f"unknown option {a}\n{usage}")
             else: extra.append(a)
         for k in extra:
             if "." not in k: sys.exit(f"bad key {k!r}: use scope.param")
             sc, n = k.split(".", 1)
             if sc not in SCOPES or n not in [x for x, _ in SCOPES[sc][1].values()]: sys.exit(f"unknown param {k} (adi2 list)")
             if (sc, n) in READONLY: sys.exit(f"{k} is display only")
+    # ---- load: validate everything before opening the device or sending anything
+    want = {}
+    if args[0] == "load":
+        for k, v in load_json(path)["settings"].items():
+            want[k] = canon(k, v)
     dev = Dev()
     state, _ = read_all(dev)
     if not state: sys.exit(NO_REPLY)
@@ -558,10 +569,6 @@ def profile_cmd(args):
         print(f"saved {name}: {len(settings)} settings -> {path}")
         return
 
-    # ---- load: validate everything before sending anything, so a bad file never half-applies
-    want = {}
-    for k, v in load_json(path)["settings"].items():
-        want[k] = canon(k, v)
     changed = [k for k in want if cur(k) != want[k][3]]
     if not changed: print(f"{name}: already active"); return
 
@@ -615,6 +622,8 @@ def main(argv):
         print(__doc__); return
     cmd, args = argv[0], argv[1:]
     if cmd == "list":
+        if len(args) > 1 or (args and args[0].startswith("-")):
+            _usage("usage: adi2 list [scope]")
         for sc, (a, t) in SCOPES.items():
             if args and sc != args[0]: continue
             for i, (n, k) in sorted(t.items()):
@@ -623,6 +632,38 @@ def main(argv):
         return
     if cmd == "profile":
         profile_cmd(args); return
+    if cmd == "dump":
+        if args not in ([], ["--json"]):
+            _usage("usage: adi2 dump [--json]")
+    elif cmd == "get":
+        if not args or any(a.startswith("-") or "." not in a for a in args):
+            _usage("usage: adi2 get scope.param [scope.param ...]")
+    elif cmd == "set":
+        force = "--force" in args
+        rest = [a for a in args if a != "--force"]
+        if not rest or len(rest) % 2 or any(k.startswith("-") for k in rest[::2]):
+            _usage("usage: adi2 set [--force] scope.param value [scope.param value ...]")
+        pairs = [(k, canon(k, v)) for k, v in zip(rest[::2], rest[1::2])]
+    elif cmd == "status":
+        if args: _usage("usage: adi2 status")
+    elif cmd == "watch":
+        if args: _usage("usage: adi2 watch")
+    elif cmd == "preset":
+        if len(args) != 2 or args[0] not in ("load", "save") or not args[1].isdigit() or not 1 <= int(args[1]) <= 9:
+            _usage("usage: adi2 preset load|save 1..9")
+    elif cmd == "factory":
+        if args != ["--yes"]:
+            _usage("factory reset wipes device settings: adi2 factory --yes")
+    elif cmd == "raw":
+        if not args or any(a.startswith("-") for a in args):
+            _usage("usage: adi2 raw F0 ... F7")
+        try:
+            raw_bytes = bytes(int(x, 16) for x in args)
+        except ValueError:
+            _usage("usage: adi2 raw F0 ... F7 (hex bytes 00..FF)")
+    else:
+        _usage(f"unknown command {cmd}\n{__doc__}")
+
     dev = Dev()
     if cmd == "dump":
         state, status = read_all(dev)
@@ -643,10 +684,6 @@ def main(argv):
             sc, n = a.split(".", 1)
             print(f"{a} = {state.get(sc, {}).get(n, '?')}")
     elif cmd == "set":
-        force = "--force" in args
-        args = [a for a in args if a != "--force"]
-        if not args or len(args) % 2: sys.exit("usage: adi2 set [--force] scope.param value [scope.param value ...]")
-        pairs = [(k, canon(k, v)) for k, v in zip(args[::2], args[1::2])]
         state, _ = read_all(dev)
         if not state: sys.exit(NO_REPLY)
         cur = lambda k: state.get(k.split(".", 1)[0], {}).get(k.split(".", 1)[1])
@@ -693,20 +730,14 @@ def main(argv):
                     if (sc, n) in seen: print(f"{time.strftime('%H:%M:%S')} {sc}.{n} = {v}", flush=True)
                     seen[(sc, n)] = v
     elif cmd == "preset":
-        if len(args) != 2 or args[0] not in ("load", "save") or not args[1].isdigit() or not 1 <= int(args[1]) <= 9:
-            sys.exit("usage: adi2 preset load|save 1..9")
         n = int(args[1])
         dev.send(0x04, [n if args[0] == "load" else 0x09 + n])
         print(f"{args[0]}ed setup {n}")
     elif cmd == "factory":
-        if "--yes" not in args: sys.exit("factory reset wipes device settings: adi2 factory --yes")
         dev.send(0x04, [0x13]); print("factory settings loaded")
     elif cmd == "raw":
-        b = bytes(int(x, 16) for x in args)
-        dev.write(b)
+        dev.write(raw_bytes)
         for m in dev.messages(): print(m.hex(" ").upper())
-    else:
-        sys.exit(f"unknown command {cmd}\n{__doc__}")
 
 if __name__ == "__main__":
     main(sys.argv[1:])
