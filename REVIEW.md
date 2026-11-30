@@ -16,14 +16,17 @@ reject. The rules describe master as it stands; a diff may tighten them, never l
   `REGIONS` is the only list of sectors it may touch; a diff may not widen it.
 - The readers (`tools/adi2_readback.py`, `tools/adi2_fw.py`) send only the requests their
   docstrings list: vendor IN 0x1C (revision), vendor IN 0x19 (busy poll), bulk IN EP 0x88, and the
-  one vendor OUT 0x18 with wValue 0x0001 (read page). The setup bytes are constants; only wIndex
-  (the page) is a variable, range checked before the `ioctl`. Any other vendor OUT, any other
-  wValue on 0x18 (0x0002, 0x0003 and 0x0033 are program and erase), 0x17, 0x21, or any bulk OUT is
-  a reject.
+  one vendor OUT 0x18 with wValue 0x0001 (read page). Any other vendor OUT, any other wValue on
+  0x18 (0x0002, 0x0003 and 0x0033 are program and erase), 0x17, 0x21, or any bulk OUT is a reject.
+- In `tools/adi2_readback.py` the setup bytes are constants in `_ctrl_in4` and `_cmd_read_page`;
+  only wIndex (the page) is a variable, range checked before the `ioctl`. `tools/adi2_fw.py` goes
+  through a generic `ctrl()` helper with one fixed page (0x17FF) and is not covered by the AST
+  scans: every call a diff adds or changes there is read against the list above by hand, and the
+  arguments stay literal constants.
 - Every vendor request a diff adds is a known IN (read) request with a comment naming what it
   reads, and comes with a matching assertion in `tools/test_adi2_flash.py`.
-- `tools/test_adi2_flash.py` enforces this with AST scans (`SimulatorHasNoDeviceIO`,
-  `ReaderCanOnlyRead`). A diff that relaxes one of those scans, or moves device code where the scan
+- `tools/test_adi2_flash.py` enforces this for `adi2_flash.py` and `adi2_readback.py` with AST
+  scans (`SimulatorHasNoDeviceIO`, `ReaderCanOnlyRead`). A diff that relaxes one of those scans, or moves device code where the scan
   does not look, is a reject.
 - RME firmware images are not redistributed: nothing from the flash tool archive (images,
   binaries, extracted blobs) is committed. They live in the cache dir.
@@ -38,8 +41,9 @@ reject. The rules describe master as it stands; a diff may tighten them, never l
 - Profile load order: quieter first (mute or dim on, volume down), then `device.basic_mode`, then
   routing, then anything that can get louder (volume up, mute or dim off, ref levels, the line vs
   phones mutes). A key that can make the unit louder goes in the last group.
-- Validate before sending: a bad key, value or profile name exits non zero with nothing sent
-  (`canon` and `profile_path` run before the first `send`). A file never half applies.
+- Validate before setting: a bad key, value or profile name exits non zero with no 0x02 (set)
+  message sent (`canon` and `profile_path` run before the first set; `profile load` may already
+  have sent the 0x03 read request). A file never half applies.
 - `profile save` stores routing and mode only; volumes, ref levels, mute and dim only with
   `--with-levels`. A profile loaded later must not make anything louder by default.
 - Destructive commands stay explicit: `factory` needs `--yes`, `preset save` names a slot, `raw`
@@ -92,5 +96,5 @@ reject. The rules describe master as it stands; a diff may tighten them, never l
   (`alsa_card.usb-RME_ADI-2_Pro__<serial>__<usb-id>-00`). Configs keep the placeholder and
   `install.sh` fills it in on the user's machine; a committed file with a real card name is a
   reject. The same goes for `dump --json` output, read back dumps and dry-run logs pasted into docs.
-- The public repo URL and the LICENSE copyright line are the only places the author's handle
-  appears.
+- The author's public handle appears only in the LICENSE copyright line and the README clone URL
+  (both predate this file); a diff adds it nowhere else.

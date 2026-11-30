@@ -35,7 +35,8 @@ The hardware tier adds read only proof against the real unit, and only when you 
 ## 1. Offline tier (always allowed)
 
 Opens no MIDI port, no USB device, plays nothing, needs no sudo, network or device, writes nothing
-to the real HOME. Needs `shellcheck` (step 2 fails without it). It passes the same on a machine with
+to the real HOME. Needs `shellcheck` (step 2 fails without it), alsa-lib and the ALSA sequencer
+(`/dev/snd/seq`; steps 4i and 4j open it to reach the dead port). It passes the same on a machine with
 the RME plugged in and on one without it:
 
 - It exports `ADI2_SEQ_PORT=200:0` for every step. That is `adi2`'s test hook for the sequencer
@@ -228,6 +229,7 @@ MIDI and USB reads are allowed under the AUDIO HOLD; this tier plays nothing. Ru
 of the user's is read or written:
 
 ```bash
+W=$(git rev-parse --show-toplevel) || exit 1
 unset ADI2_SEQ_PORT
 X=$(mktemp -d) && trap 'rm -rf -- "$X"' EXIT
 export XDG_CONFIG_HOME="$X/config"
@@ -264,7 +266,7 @@ note that allows that exact run.
   (`<worktree>/adi2`, never a real home path).
 - The offline block's output, both runs: every step with its `exit N`, the summary and
   `OFFLINE TIER GREEN`. `EXAMPLE-RUN.md` next to this file shows a recorded passing run. Name the
-  steps expected to be non zero (4g and 4r exit 1, 4l exits 2, 7a to 7e exit 1 for no hit) and why.
+  steps expected to be non zero (4g and 4r exit 1, 4l exits 2, 4q and 7a to 7e exit 1 for no hit) and why.
 - The merge gate's last line (`VERIFY GREEN`).
 - The hardware tier: either "not run: not the device holder" (or "unit not detected"), or the
   holder note, both dumps' comparison and the exit of every command.
