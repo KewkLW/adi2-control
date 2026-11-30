@@ -5,19 +5,24 @@ Protocol: docs/proto/MIDITable_ADI-2_261030.ods (RME, "MIDI-Protocol for RME ADI
 ADI-2 Pro and ADI-2/4 Pro SE/EX"). Stdlib + libasound (ctypes), talks to the ALSA sequencer port.
 
   adi2 dump [--json]          every setting, decoded
-  adi2 get ph12.volume        one setting (scope.param)
-  adi2 set ph12.volume -20    set one or more: adi2 set ph12.mute on ph12.dim off
-  adi2 status                 lock/clock/plug/rate status word
+  adi2 get [--json] ph12.volume [scope.param ...]
+                              one or more settings (scope.param)
+  adi2 set [--force] ph12.volume -20
+                              set one or more: adi2 set ph12.mute on ph12.dim off
+  adi2 status [--json]        lock/clock/plug/rate status word (JSON)
   adi2 watch                  print changes live (knob turns, remote)
-  adi2 list [scope]           all known parameter names and allowed values
+  adi2 list [scope] [--json]  all known parameter names and allowed values
   adi2 preset load|save N     device setups 1..9 (save overwrites that slot)
-  adi2 profile list           named setups for jobs (dj-stream, pc, ...)
-  adi2 profile show NAME      what a named setup sets
+  adi2 profile list [--json]  named setups for jobs (dj-stream, pc, ...)
+  adi2 profile show NAME [--json]
+                              what a named setup sets
   adi2 profile save NAME [--with-levels] [--note=TEXT] [scope.param ...]
                               store the current routing and mode; volumes, ref levels,
                               mute and dim only with --with-levels
   adi2 profile load NAME      apply it (basic_mode first; phones +6 dB volume guard applies)
   adi2 raw F0 ... F7          send raw SysEx, print replies
+
+Pass -h / --help to any subcommand for usage (exits 0 without opening MIDI).
 """
 import ctypes, ctypes.util, json, os, re, select, sys, time
 
@@ -511,13 +516,48 @@ def _usage(msg):
     print(msg, file=sys.stderr)
     sys.exit(2)
 
+CMD_USAGE = {
+    "dump": "usage: adi2 dump [--json]",
+    "get": "usage: adi2 get [--json] scope.param [scope.param ...]",
+    "set": "usage: adi2 set [--force] scope.param value [scope.param value ...]",
+    "status": "usage: adi2 status [--json]",
+    "watch": "usage: adi2 watch",
+    "list": "usage: adi2 list [scope] [--json]",
+    "preset": "usage: adi2 preset load|save 1..9",
+    "factory": "usage: adi2 factory --yes",
+    "raw": "usage: adi2 raw F0 ... F7",
+    "profile": "usage: adi2 profile list [--json] | show NAME [--json] | save NAME [--with-levels] [--note TEXT] [scope.param ...] | load NAME",
+}
+PROFILE_USAGE = {
+    "list": "usage: adi2 profile list [--json]",
+    "show": "usage: adi2 profile show NAME [--json]",
+    "save": "usage: adi2 profile save NAME [--with-levels] [--note TEXT] [scope.param ...]",
+    "load": "usage: adi2 profile load NAME",
+}
+
+def _wants_help(args):
+    return any(a in ("-h", "--help") for a in args)
+
 def profile_cmd(args):
-    usage = "usage: adi2 profile list | show NAME | save NAME [--with-levels] [--note TEXT] [scope.param ...] | load NAME"
-    if not args or args[0] not in ("list", "show", "save", "load"): _usage(usage)
-    if args[0] == "list":
-        if len(args) > 1: _usage(usage)
+    usage = CMD_USAGE["profile"]
+    if not args: _usage(usage)
+    if args[0] in ("-h", "--help", "help"):
+        if len(args) == 1:
+            print(usage); return
+        if len(args) == 2 and args[1] in PROFILE_USAGE:
+            print(PROFILE_USAGE[args[1]]); return
+        _usage(usage)
+    if args[0] not in PROFILE_USAGE: _usage(usage)
+    sub = args[0]
+    if _wants_help(args[1:]):
+        print(PROFILE_USAGE[sub]); return
+    if sub == "list":
+        as_json = "--json" in args[1:]
+        rest = [a for a in args[1:] if a != "--json"]
+        if rest: _usage(PROFILE_USAGE["list"])
         seen = set()
-        for where, d in (("", PROFILE_DIR), ("example", EXAMPLE_DIR)):
+        rows = []
+        for where, d in (("user", PROFILE_DIR), ("example", EXAMPLE_DIR)):
             if not os.path.isdir(d): continue
             for f in sorted(os.listdir(d)):
                 if not f.endswith(".json") or f[:-5] in seen: continue
@@ -526,18 +566,35 @@ def profile_cmd(args):
                     with open(os.path.join(d, f)) as fh: note = json.load(fh).get("note", "")
                 except (OSError, ValueError):
                     note = "(unreadable JSON)"
-                print(f"{f[:-5]:16} {'(' + where + ') ' if where else ''}{note}")
+                rows.append({"name": f[:-5], "source": where, "note": note})
+        if as_json:
+            print(json.dumps(rows, indent=1))
+        else:
+            for r in rows:
+                tag = "(example) " if r["source"] == "example" else ""
+                print(f"{r['name']:16} {tag}{r['note']}")
         return
-    if len(args) < 2 or args[1].startswith(("-", ".")): _usage(usage)
-    if args[0] in ("show", "load") and len(args) > 2: _usage(usage)
-    name = args[1]
-    path = profile_path(name, write=args[0] == "save")
-    if args[0] == "show":
+    if sub == "show":
+        as_json = "--json" in args[1:]
+        rest = [a for a in args[1:] if a != "--json"]
+        if len(rest) != 1 or rest[0].startswith(("-", ".")): _usage(PROFILE_USAGE["show"])
+        name = rest[0]
+        path = profile_path(name, write=False)
         d = load_json(path)
-        if d.get("note"): print(f"# {d['note']}")
-        for k, v in d["settings"].items(): print(f"{k:28} {v}")
+        if as_json:
+            out = {"name": name, "note": d.get("note", "")}
+            if "saved" in d: out["saved"] = d["saved"]
+            out["settings"] = d["settings"]
+            print(json.dumps(out, indent=1))
+        else:
+            if d.get("note"): print(f"# {d['note']}")
+            for k, v in d["settings"].items(): print(f"{k:28} {v}")
         return
-    if args[0] == "save":
+    if len(args) < 2 or args[1].startswith(("-", ".")): _usage(PROFILE_USAGE[sub])
+    if sub == "load" and len(args) > 2: _usage(PROFILE_USAGE["load"])
+    name = args[1]
+    path = profile_path(name, write=sub == "save")
+    if sub == "save":
         rest, note, levels, extra = args[2:], "", False, []
         while rest:
             a = rest.pop(0)
@@ -546,7 +603,7 @@ def profile_cmd(args):
             elif a == "--note":
                 if not rest: _usage("--note needs a text")
                 note = rest.pop(0)
-            elif a.startswith("-"): _usage(f"unknown option {a}\n{usage}")
+            elif a.startswith("-"): _usage(f"unknown option {a}\n{PROFILE_USAGE['save']}")
             else: extra.append(a)
         for k in extra:
             if "." not in k: sys.exit(f"bad key {k!r}: use scope.param")
@@ -555,14 +612,14 @@ def profile_cmd(args):
             if (sc, n) in READONLY: sys.exit(f"{k} is display only")
     # ---- load: validate everything before opening the device or sending anything
     want = {}
-    if args[0] == "load":
+    if sub == "load":
         for k, v in load_json(path)["settings"].items():
             want[k] = canon(k, v)
     dev = Dev()
     state, _ = read_all(dev)
     if not state: sys.exit(NO_REPLY)
     cur = lambda k: state.get(k.split(".", 1)[0], {}).get(k.split(".", 1)[1])
-    if args[0] == "save":
+    if sub == "save":
         keys = list(dict.fromkeys(PROFILE_KEYS + (LEVEL_KEYS if levels else []) + extra))
         settings = {k: cur(k) for k in keys if cur(k) is not None}
         save_profile(path, {"note": note, "saved": time.strftime("%Y-%m-%d %H:%M"), "settings": settings})
@@ -618,45 +675,68 @@ def profile_cmd(args):
     if drift: sys.exit(1)
 
 def main(argv):
-    if not argv or argv[0] in ("-h", "--help", "help"):
+    if not argv or argv[0] in ("-h", "--help"):
         print(__doc__); return
+    if argv[0] == "help":
+        if len(argv) == 1:
+            print(__doc__); return
+        if len(argv) == 2 and argv[1] in CMD_USAGE:
+            print(CMD_USAGE[argv[1]]); return
+        if len(argv) == 3 and argv[1] == "profile" and argv[2] in PROFILE_USAGE:
+            print(PROFILE_USAGE[argv[2]]); return
+        _usage(f"unknown command {' '.join(argv[1:])}\n{__doc__}")
     cmd, args = argv[0], argv[1:]
-    if cmd == "list":
-        if len(args) > 1 or (args and args[0].startswith("-")):
-            _usage("usage: adi2 list [scope]")
-        for sc, (a, t) in SCOPES.items():
-            if args and sc != args[0]: continue
-            for i, (n, k) in sorted(t.items()):
-                desc = k if isinstance(k, list) else {0.5: "0.5 dB steps", 0.1: "0.1 steps (volume dB)", 0.01: "-1.00..1.00", "hz": "Hz"}.get(k, "raw int")
-                print(f"{sc}.{n:24} {desc}")
-        return
     if cmd == "profile":
         profile_cmd(args); return
+    if cmd in CMD_USAGE and _wants_help(args):
+        print(CMD_USAGE[cmd]); return
+    if cmd == "list":
+        as_json = "--json" in args
+        rest = [a for a in args if a != "--json"]
+        if len(rest) > 1 or (rest and rest[0].startswith("-")):
+            _usage(CMD_USAGE["list"])
+        if rest and rest[0] not in SCOPES:
+            _usage(f"unknown scope {rest[0]}; scopes: {', '.join(SCOPES)}")
+        out = {}
+        for sc, (a, t) in SCOPES.items():
+            if rest and sc != rest[0]: continue
+            entries = {}
+            for i, (n, k) in sorted(t.items()):
+                desc = k if isinstance(k, list) else {0.5: "0.5 dB steps", 0.1: "0.1 steps (volume dB)", 0.01: "-1.00..1.00", "hz": "Hz"}.get(k, "raw int")
+                entries[n] = desc
+                if not as_json:
+                    print(f"{sc}.{n:24} {desc}")
+            out[sc] = entries
+        if as_json:
+            print(json.dumps(out, indent=1))
+        return
     if cmd == "dump":
         if args not in ([], ["--json"]):
-            _usage("usage: adi2 dump [--json]")
+            _usage(CMD_USAGE["dump"])
     elif cmd == "get":
-        if not args or any(a.startswith("-") or "." not in a for a in args):
-            _usage("usage: adi2 get scope.param [scope.param ...]")
+        get_json = "--json" in args
+        get_keys = [a for a in args if a != "--json"]
+        if not get_keys or any(a.startswith("-") or "." not in a for a in get_keys):
+            _usage(CMD_USAGE["get"])
     elif cmd == "set":
         force = "--force" in args
         rest = [a for a in args if a != "--force"]
         if not rest or len(rest) % 2 or any(k.startswith("-") for k in rest[::2]):
-            _usage("usage: adi2 set [--force] scope.param value [scope.param value ...]")
+            _usage(CMD_USAGE["set"])
         pairs = [(k, canon(k, v)) for k, v in zip(rest[::2], rest[1::2])]
     elif cmd == "status":
-        if args: _usage("usage: adi2 status")
+        if args not in ([], ["--json"]): _usage(CMD_USAGE["status"])
     elif cmd == "watch":
-        if args: _usage("usage: adi2 watch")
+        if args: _usage(CMD_USAGE["watch"])
     elif cmd == "preset":
         if len(args) != 2 or args[0] not in ("load", "save") or not args[1].isdigit() or not 1 <= int(args[1]) <= 9:
-            _usage("usage: adi2 preset load|save 1..9")
+            _usage(CMD_USAGE["preset"])
     elif cmd == "factory":
         if args != ["--yes"]:
             _usage("factory reset wipes device settings: adi2 factory --yes")
     elif cmd == "raw":
         if not args or any(a.startswith("-") for a in args):
-            _usage("usage: adi2 raw F0 ... F7")
+            _usage(CMD_USAGE["raw"])
         try:
             raw_bytes = bytes(int(x, 16) for x in args)
         except ValueError:
@@ -680,7 +760,13 @@ def main(argv):
     elif cmd == "get":
         state, _ = read_all(dev)
         if not state: sys.exit(NO_REPLY)
-        for a in args:
+        if get_json:
+            res = {}
+            for a in get_keys:
+                sc, n = a.split(".", 1)
+                res[a] = state.get(sc, {}).get(n)
+            print(json.dumps(res, indent=1)); return
+        for a in get_keys:
             sc, n = a.split(".", 1)
             print(f"{a} = {state.get(sc, {}).get(n, '?')}")
     elif cmd == "set":

@@ -161,6 +161,151 @@ class CliValidationBeforeDev(unittest.TestCase):
                 adi2.main(argv)
             self.assertIn("adi2 dump", out.getvalue())
 
+    def test_subcommand_help_exits_zero_without_opening_dev(self):
+        cases = [
+            ["list", "-h"], ["list", "--help"], ["help", "list"],
+            ["dump", "-h"], ["dump", "--help"], ["help", "dump"],
+            ["get", "-h"], ["get", "--help"], ["help", "get"],
+            ["set", "-h"], ["set", "--help"], ["help", "set"],
+            ["status", "-h"], ["status", "--help"], ["help", "status"],
+            ["watch", "-h"], ["watch", "--help"], ["help", "watch"],
+            ["preset", "-h"], ["preset", "--help"], ["help", "preset"],
+            ["factory", "-h"], ["factory", "--help"], ["help", "factory"],
+            ["raw", "-h"], ["raw", "--help"], ["help", "raw"],
+            ["profile", "-h"], ["profile", "--help"], ["profile", "help"], ["help", "profile"],
+            ["profile", "list", "-h"], ["profile", "list", "--help"], ["profile", "help", "list"], ["help", "profile", "list"],
+            ["profile", "show", "-h"], ["profile", "show", "--help"], ["profile", "help", "show"], ["help", "profile", "show"],
+            ["profile", "save", "-h"], ["profile", "save", "--help"], ["profile", "help", "save"], ["help", "profile", "save"],
+            ["profile", "load", "-h"], ["profile", "load", "--help"], ["profile", "help", "load"], ["help", "profile", "load"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    adi2.main(argv)
+                self.assertIn("usage: adi2 ", out.getvalue(), argv)
+                self.assertEqual(err.getvalue(), "", argv)
+
+    def test_json_rejects_invalid_and_mutating_commands_before_dev(self):
+        cases = [
+            ["help", "bogus"],
+            ["profile", "help", "bogus"],
+            ["list", "bogus"],
+            ["list", "bogus", "--json"],
+            ["get", "--json"],
+            ["set", "--json", "line.source", "auto"],
+            ["watch", "--json"],
+            ["preset", "--json", "load", "1"],
+            ["factory", "--json"],
+            ["raw", "--json", "F0", "F7"],
+            ["profile", "show", "--json"],
+            ["profile", "load", "usb", "--json"],
+            ["profile", "save", "p", "--json"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                    adi2.main(argv)
+                self.assertEqual(cm.exception.code, 2, argv)
+                self.assertTrue(err.getvalue().strip(), argv)
+
+
+class JsonOutputOfflineAndMocked(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._orig_profile_dir = adi2.PROFILE_DIR
+        self._orig_dev = adi2.Dev
+        self._orig_read = adi2.read_all
+        adi2.PROFILE_DIR = self.tmp.name
+        def boom():
+            raise AssertionError("Dev() must not be called for offline JSON commands")
+        adi2.Dev = boom
+
+    def tearDown(self):
+        adi2.PROFILE_DIR = self._orig_profile_dir
+        adi2.Dev = self._orig_dev
+        adi2.read_all = self._orig_read
+        self.tmp.cleanup()
+
+    def _run_json(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            adi2.main(argv)
+        self.assertEqual(err.getvalue(), "", argv)
+        return json.loads(out.getvalue())
+
+    def test_profile_list_json_offline_precedence_and_bad_file(self):
+        with open(os.path.join(self.tmp.name, "usb.json"), "w") as f:
+            json.dump({"note": "custom usb override", "settings": {"device.basic_mode": "usb"}}, f)
+        with open(os.path.join(self.tmp.name, "broken.json"), "w") as f:
+            f.write("{not valid json")
+
+        data = self._run_json(["profile", "list", "--json"])
+        self.assertIsInstance(data, list)
+        by_name = {row["name"]: row for row in data}
+        self.assertEqual(by_name["usb"], {"name": "usb", "source": "user", "note": "custom usb override"})
+        self.assertEqual(by_name["broken"], {"name": "broken", "source": "user", "note": "(unreadable JSON)"})
+        self.assertEqual(by_name["analog-to-line"]["source"], "example")
+        self.assertTrue(by_name["analog-to-line"]["note"])
+
+    def test_profile_show_json_offline(self):
+        for argv in (["profile", "show", "usb", "--json"], ["profile", "show", "--json", "usb"]):
+            with self.subTest(argv=argv):
+                data = self._run_json(argv)
+                self.assertEqual(data["name"], "usb")
+                self.assertEqual(data["settings"]["device.basic_mode"], "usb")
+                self.assertIn("note", data)
+
+    def test_list_json_offline(self):
+        all_data = self._run_json(["list", "--json"])
+        self.assertIn("device", all_data)
+        self.assertIn("ph12", all_data)
+        self.assertIn("basic_mode", all_data["device"])
+        self.assertIsInstance(all_data["device"]["basic_mode"], list)
+
+        for argv in (["list", "ph12", "--json"], ["list", "--json", "ph12"]):
+            with self.subTest(argv=argv):
+                scoped = self._run_json(argv)
+                self.assertEqual(list(scoped.keys()), ["ph12"])
+                self.assertIn("volume", scoped["ph12"])
+
+    def test_dump_status_get_json_with_mocked_dev(self):
+        # Synthetic 0x07 status frame: F0 00 20 0D 72 07 <13 payload bytes> F7
+        status_msg = bytes([0xF0, 0x00, 0x20, 0x0D, 0x72, 0x07,
+                            0x41, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x01, 0x00,
+                            0xF7])
+        class FakeStatus(Fake):
+            def messages(self, quiet=1.2, total=8.0, forever=False):
+                yield status_msg
+
+        fake = FakeStatus()
+        adi2.Dev = lambda: fake
+        adi2.read_all = lambda dev: (
+            {"device": {"basic_mode": "usb"}, "line": {"source": "auto"}, "ph34": {"volume": -20.0}},
+            status_msg,
+        )
+
+        dump_data = self._run_json(["dump", "--json"])
+        self.assertEqual(dump_data["device"]["basic_mode"], "usb")
+        self.assertEqual(dump_data["ph34"]["volume"], -20.0)
+        self.assertIn("_status", dump_data)
+        self.assertEqual(dump_data["_status"]["protocol_rev"], 2)
+
+        st_default = self._run_json(["status"])
+        st_flag = self._run_json(["status", "--json"])
+        self.assertEqual(st_default, st_flag)
+        self.assertEqual(st_flag["protocol_rev"], 2)
+        self.assertTrue(st_flag["phones34_active"])
+
+        for argv in (
+            ["get", "--json", "line.source", "ph34.volume", "line.mute"],
+            ["get", "line.source", "ph34.volume", "line.mute", "--json"],
+        ):
+            with self.subTest(argv=argv):
+                g = self._run_json(argv)
+                self.assertEqual(g, {"line.source": "auto", "ph34.volume": -20.0, "line.mute": None})
+
 
 class ProfileReconnectAndDrift(unittest.TestCase):
     def setUp(self):

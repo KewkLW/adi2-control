@@ -1,7 +1,23 @@
 # adi2-control
 
-Control an **RME ADI-2 Pro** from Linux: every setting on the unit, from the command line, plus a
-PipeWire setup that makes it behave like a normal stereo sound card.
+Control an **RME ADI-2 Pro** from Linux: every setting on the unit, from the command line, plus an
+optional PipeWire setup that makes it behave like a normal stereo sound card.
+
+## Quickstart
+
+```bash
+git clone https://github.com/KewkLW/adi2-control && cd adi2-control
+./install.sh                       # link adi2 into ~/.local/bin (no sudo), check deps
+adi2 status                        # read lock, clock, sample rate, and plugged jacks (JSON)
+adi2 profile list                  # list saved and example profiles (add --json for JSON)
+rm ~/.local/bin/adi2               # uninstall CLI (see Uninstall below for profiles/PipeWire)
+```
+
+Make sure `~/.local/bin` is on your `PATH`. Every subcommand accepts `-h` / `--help` (exit 0
+without opening MIDI), and read-only query commands (`dump`, `status`, `get`, `list`,
+`profile list`, `profile show`) accept `--json` for strict JSON output. Nothing in this repo sends
+firmware writes or erases to the unit (see "Firmware: read only, and the updater is research"
+below).
 
 ## Why this exists
 
@@ -33,9 +49,7 @@ but different device IDs and parameter tables; they are not handled here and hav
 
 ## Install
 
-```
-git clone https://github.com/KewkLW/adi2-control
-cd adi2-control
+```bash
 ./install.sh                       # puts `adi2` in ~/.local/bin, checks dependencies
 ./install.sh --pipewire            # also installs the PipeWire configs, filled in for your unit
 ./install.sh --pipewire --restart  # ...and restarts PipeWire to load them (audio drops for a second)
@@ -55,17 +69,21 @@ Check it can see the unit: `adi2 status`.
 
 ## Use
 
+```bash
+adi2 dump [--json]                      every setting, decoded
+adi2 get [--json] line.source ph34.volume
+                                        one or more settings
+adi2 set line.source analog             change settings, read back; exit 1 if one did not take
+                                        (volume raises over 6 dB, or with the volume unknown, need --force)
+adi2 list [scope] [--json]              every parameter name and its allowed values (offline)
+adi2 watch                              print changes live (knob turns, other remotes)
+adi2 status [--json]                    lock, clock, sample rate, what is plugged in (JSON)
+adi2 preset load|save N                 the unit's own setup slots 1..9 (save overwrites the slot)
+adi2 raw F0 .. F7                       send raw SysEx, print the replies
 ```
-adi2 dump [--json]               every setting, decoded
-adi2 get line.source ph34.volume one or more settings
-adi2 set line.source analog      change settings, read back; exit 1 if one did not take
-                                 (volume raises over 6 dB, or with the volume unknown, need --force)
-adi2 list [scope]                every parameter name and its allowed values
-adi2 watch                       print changes live (knob turns, other remotes)
-adi2 status                      lock, clock, sample rate, what is plugged in
-adi2 preset load|save N          the unit's own setup slots 1..9 (save overwrites the slot)
-adi2 raw F0 .. F7                send raw SysEx, print the replies
-```
+
+Every subcommand accepts `-h` or `--help` (prints usage and exits 0 without opening MIDI), and
+rejects unknown flags or arguments with exit 2 before opening the ALSA sequencer.
 
 Scopes: `input`, `line` (the rear XLR and TRS outputs), `ph12` (Phones 1/2), `ph34` (Phones 3/4),
 their EQs (`line_eq_l`, `ph12_eq_r`, ...), and `device`.
@@ -74,12 +92,12 @@ their EQs (`line_eq_l`, `ph12_eq_r`, ...), and `device`.
 
 A profile stores the unit's routing and mode under a name, so switching between jobs is one command.
 
-```
-adi2 profile list                list yours and the examples that ship in profiles/
-adi2 profile show NAME           what it sets
-adi2 profile load NAME           apply it
+```bash
+adi2 profile list [--json]              list yours and the examples that ship in profiles/ (offline)
+adi2 profile show NAME [--json]         what it sets (offline)
+adi2 profile load NAME                  apply it
 adi2 profile save NAME [--note "what it is for"] [--with-levels] [scope.param ...]
-                                 save how the unit is set right now (extra keys are added)
+                                        save how the unit is set right now (extra keys are added)
 ```
 
 Examples in this repo:
@@ -163,8 +181,8 @@ Midi Through) points it at a virtual sequencer port in place of the device.
 ## Tests
 
 `python3 -I tools/test_adi2_cli.py` checks the safety rules (volume guard, profile validation and
-order) against a fake device. It never opens MIDI. `python3 -I tools/test_adi2_flash.py` covers the
-firmware research tools.
+order, reconnect and drift retry) plus `--help` and `--json` CLI behavior against a fake device. It
+never opens MIDI. `python3 -I tools/test_adi2_flash.py` covers the firmware research tools.
 
 ## Uninstall
 
