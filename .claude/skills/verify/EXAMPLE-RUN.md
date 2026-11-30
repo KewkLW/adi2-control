@@ -16,22 +16,23 @@ else PRIV_PATTERNS=<private-patterns> \
   systemd-run --user --scope -q -p TasksMax=2000 timeout 600 bash "$F" >run.txt 2>&1; echo "block exit $?"; fi
 ```
 
-The extracted file was 147 lines: the begin marker, the recursion guard, and nothing that reads
+The extracted file was 150 lines: the begin marker, the recursion guard, and nothing that reads
 `SKILL.md` or starts itself (the self-reference grep found nothing). It ran under the 2000 task cap
-and the 10 minute timeout and printed `block exit 0`. It was run twice; both runs gave the same 72
+and the 10 minute timeout and printed `block exit 0`. It was run twice; both runs gave the same 74
 PASS lines, no FAIL and `block exit 0`. The output below is the second run. The two outputs differ only
-in a test timing (`Ran 19 tests in 0.002s` against `0.003s`) and the name of a temp file the flash
-test prints.
+in the name of a temp file the flash test prints.
 
 The machine has an RME ADI-2 Pro on USB. The block never reached it: every step ran with
-`ADI2_SEQ_PORT=200:0` (step 0 confirmed no such sequencer client), so the only two steps that open
-the device (4i `dump`, 4J5 `dump --json`) failed with `cannot connect ... port 200:0` before sending
+`ADI2_SEQ_PORT=200:0` (step 0 confirmed no such sequencer client), so the only three steps that open
+the device (4i `dump`, 4V `get nosuch.param`, 4J5 `dump --json`) failed with `cannot connect ... port 200:0` before sending
 a byte, and step 6 shows no stub for `sudo`, `amidi`, `aplay`, `pw-play`, `pw-cat`, `systemctl`,
 `wpctl` or `pactl` was called. Step 4j (an unknown flag), the 4H steps (`-h`/`--help` on every
 subcommand and profile action, `help CMD`, and help after the arguments of `set`, `profile load` and
 `factory --yes`) and the 4U steps (bad arguments to every command) all ended at the argument check:
 the right exit code (0 for help, 2 for bad arguments), the usage line, and no `200:0` or `cannot` in
-the output. The 4J steps parsed the stdout of `list --json`, `list ph12 --json`, `profile list --json`
+the output. 4V records where the checks before the device end: `set nosuch.param 1` exits 1 on
+the unknown scope before the sequencer, while `get nosuch.param` (a well formed key) reaches the dead
+port. The 4J steps parsed the stdout of `list --json`, `list ph12 --json`, `profile list --json`
 and `profile show usb --json` as JSON. The hardware tier was not run: no board note names this worker
 the RME device holder.
 
@@ -45,8 +46,9 @@ Checked separately, so the guards and the new helpers are known to bite (not par
 - No sequencer open before the argument check, seen with `strace -f -e trace=openat,open`:
   `adi2 --no-such-flag`, `frobnicate`, `set ph12.volume`, `factory`, `raw zz` (all exit 2),
   `set ph12.volume 0 --help`, `profile load usb --help`, `dump --help` and `list --json` (all exit 0)
-  opened `/dev/snd/seq` 0 times; `adi2 dump` (exit 1, dead port) opened it once, so the trace sees it
-  when it happens.
+  opened `/dev/snd/seq` 0 times, and so did `set nosuch.param 1`, `profile save a/b` and
+  `profile load nosuch` (exit 1); `adi2 dump` and `get nosuch.param` (exit 1, dead port) opened it
+  once each, so the trace sees it when it happens.
 - Recursion guard: the extracted block run with `VERIFY_OFFLINE_RUNNING=1` printed
   `offline block: already running (recursion guard), refusing` and exited 2.
 - Task cap: the same `systemd-run` scope with `TasksMax=5` around 10 background `sleep` jobs gave
@@ -62,8 +64,8 @@ Expected non zero exits: 4g `profile show no-such` and 4r an unknown readback gr
 unknown installer flag exits 2, 4q and 7a to 7e exit 1 because their grep found nothing. 4a to 4j,
 4m, 4o, 4p, 4s and every 4H, 4U and 4J step run through a helper (`expect`, `nodev` or `isjson`):
 its first line `command exit N` is the command's own exit code, and the step passes only when that
-code, the expected text and (for `nodev`) the absence of `200:0` and `cannot` all hold. So 4h, 4i
-and 4J5 show the command itself exiting 1, and 4j and the 4U steps show it exiting 2, which is the
+code, the expected text and (for `nodev`) the absence of `200:0` and `cannot` all hold. So 4h, 4i,
+both 4V steps and 4J5 show the command itself exiting 1, and 4j and the 4U steps show it exiting 2, which is the
 point of those steps.
 
 ```text
@@ -88,7 +90,7 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) adi2 tools/adi2_flash.py too
 == 3a tools/test_adi2_cli.py: python3 -I <worktree>/tools/test_adi2_cli.py
    | ...................
    | ----------------------------------------------------------------------
-   | Ran 19 tests in 0.003s
+   | Ran 19 tests in 0.002s
    | ...
    | line.volume = -8.5   <- did not take
    | line.volume = -8.5   <- did not take
@@ -415,6 +417,16 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) adi2 tools/adi2_flash.py too
    | usage: adi2 profile save NAME [--with-levels] [--note TEXT] [scope.param ...]
    exit 0
 
+== 4V adi2 set nosuch.param 1 (expect 1, before the sequencer): <scratch>/nodev 1 unknown scope nosuch <worktree>/adi2 set nosuch.param 1
+   | command exit 1
+   | unknown scope nosuch; scopes: input, input_eq_l, input_eq_r, line, line_eq_l, line_eq_r, ph12, ph12_eq_l, ph12_eq_r, ph34, ph34_eq_l, ph34_eq_r, device
+   exit 0
+
+== 4V adi2 get nosuch.param (well formed, reaches the dead port): <scratch>/expect port 200:0 <worktree>/adi2 get nosuch.param
+   | command exit 1
+   | cannot connect to ADI-2 Pro MIDI port 200:0: Invalid argument
+   exit 0
+
 == 4J1 adi2 list --json: <scratch>/isjson "device" <worktree>/adi2 list --json
    | command exit 0
    | json dict 13 items
@@ -529,6 +541,8 @@ for f in sys.argv[1:]: ast.parse(open(f).read(), f) adi2 tools/adi2_flash.py too
   PASS 4U adi2 profile list --bogus (exit 0)
   PASS 4U adi2 profile load (no name) (exit 0)
   PASS 4U adi2 profile save x --bogus (exit 0)
+  PASS 4V adi2 set nosuch.param 1 (expect 1, before the sequencer) (exit 0)
+  PASS 4V adi2 get nosuch.param (well formed, reaches the dead port) (exit 0)
   PASS 4J1 adi2 list --json (exit 0)
   PASS 4J2 adi2 list ph12 --json (exit 0)
   PASS 4J3 adi2 profile list --json (exit 0)
@@ -554,7 +568,7 @@ appears here as `<private-patterns>`. The repo owner's public handle is left out
 in LICENSE and in the README clone URL on purpose.
 
 After this file was written and committed the block was run twice more on the final tree (same
-command): 72 PASS, `OFFLINE TIER GREEN` and `block exit 0` both times, with 7a to 7e all exiting 1
+command): 74 PASS, `OFFLINE TIER GREEN` and `block exit 0` both times, with 7a to 7e all exiting 1
 over every file, this one included. The full private list, the owner's handle added back, was also
 grepped over the two files of this skill:
 

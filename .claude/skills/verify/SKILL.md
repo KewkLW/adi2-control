@@ -36,7 +36,7 @@ The hardware tier adds read only proof against the real unit, and only when you 
 
 Opens no MIDI port, no USB device, plays nothing, needs no sudo, network or device, writes nothing
 to the real HOME. Needs `shellcheck` (step 2 fails without it), alsa-lib and the ALSA sequencer
-(`/dev/snd/seq`; steps 4i and 4J5 open it to reach the dead port). It passes the same on a machine with
+(`/dev/snd/seq`; steps 4i, 4V `get` and 4J5 open it to reach the dead port). It passes the same on a machine with
 the RME plugged in and on one without it:
 
 - It exports `ADI2_SEQ_PORT=200:0` for every step. That is `adi2`'s test hook for the sequencer
@@ -53,19 +53,24 @@ the RME plugged in and on one without it:
 
 | Command (run as `$W/<path>`) | Safe here | Never in this tier |
 |---|---|---|
-| `adi2` | `--help`; `-h`/`--help` on any subcommand or profile action and `help CMD` (exit 0, before the device); `list [scope] [--json]`, `profile list [--json]`, `profile show NAME [--json]`; an unknown command or flag and bad arguments to any command (exit 2, before the device); a bad profile name (exit 1, before the device); `dump [--json]` against the dead port (exit 1) | `status`, `dump`, `get`, `watch`, `profile save` on a real port; `set`, `profile load`, `preset`, `factory`, `raw` anywhere |
+| `adi2` | `--help`; `-h`/`--help` on any subcommand or profile action and `help CMD` (exit 0, before the device); `list [scope] [--json]`, `profile list [--json]`, `profile show NAME [--json]`; an unknown command or flag, and a wrong argument shape for any command (missing or extra arguments, unknown option, out of range preset, non hex `raw` byte: exit 2, before the device); an unknown `set` scope or a bad profile name (exit 1, before the device); `dump [--json]` and a well formed `get` key, known or not, against the dead port only (exit 1) | `status`, `dump`, `get`, `watch`, `profile save` on a real port; `set`, `profile load`, `preset`, `factory`, `raw` anywhere |
 | `install.sh` | `--help`; a plain run with HOME, `XDG_BIN_HOME` and `XDG_CONFIG_HOME` in scratch | `--pipewire`, `--restart`, any run on the real HOME |
 | `tools/adi2_readback.py` | `--groups A,B,C --plan`, an unknown group (exit 1) | any run without `--plan` (opens the device, needs root) |
 | `tools/adi2_flash.py` | `--help` | `fetch` (network); `extract`, `dry-run`, `compare` are covered by its test file |
 | `tools/adi2_fw.py` | nothing (no help mode: every run opens the device) | any run |
 | `tools/test_adi2_cli.py`, `tools/test_adi2_flash.py` | `python3 -I` as is | |
 
-`adi2` checks its arguments before it builds the device connection (`Dev()`): an unknown command or
-flag, or bad arguments to any command, print a usage line and exit 2 without opening the ALSA
-sequencer, and `-h`/`--help` on any subcommand prints its usage and exits 0 the same way, even when
+`adi2` checks the shape of its arguments before it builds the device connection (`Dev()`): an
+unknown command or flag, or a wrong argument shape (missing or extra arguments, an unknown option,
+a preset outside 1..9, a `raw` byte that is not hex) print a usage line and exit 2 without opening
+the ALSA sequencer, and `-h`/`--help` on any subcommand prints its usage and exits 0 the same way, even when
 the other arguments name a write (`set ph12.volume 0 --help`). Step 4j and the 4H and 4U steps
 check exactly that: the right exit code, the usage text, and no `200:0` or `cannot` in the output
-(any path that reached the sequencer would end at the dead port and print `port 200:0`). Keep the
+(any path that reached the sequencer would end at the dead port and print `port 200:0`). Not every
+bad argument stops there: `set` checks its keys and values before the device too (an unknown scope
+exits 1, step 4V), but `get` only checks that each key has the `scope.param` shape, so a well formed
+unknown key (`get nosuch.param`) opens the sequencer and ends at the dead port (exit 1, step 4V).
+Keep the
 `ADI2_SEQ_PORT` guard on every `adi2` run anyway: if a regression moved `Dev()` ahead of the
 argument checks, the guard is what keeps it off the unit.
 
@@ -224,6 +229,9 @@ step "4U adi2 list nosuch"               0 "${GH[@]}" "$N" 2 "unknown scope nosu
 step "4U adi2 profile list --bogus"      0 "${GH[@]}" "$N" 2 "usage: adi2 profile list" "$W/adi2" profile list --bogus
 step "4U adi2 profile load (no name)"    0 "${GH[@]}" "$N" 2 "usage: adi2 profile load" "$W/adi2" profile load
 step "4U adi2 profile save x --bogus"    0 "${GH[@]}" "$N" 2 "unknown option --bogus" "$W/adi2" profile save x --bogus
+# 4V where the pre-device checks end: set validates keys first (exit 1), get does not (dead port)
+step "4V adi2 set nosuch.param 1 (expect 1, before the sequencer)" 0 "${GH[@]}" "$N" 1 "unknown scope nosuch" "$W/adi2" set nosuch.param 1
+step "4V adi2 get nosuch.param (well formed, reaches the dead port)" 0 "${GH[@]}" "$X" "port 200:0" "$W/adi2" get nosuch.param
 # 4J offline --json: stdout parses as JSON and holds the expected key; dump --json still needs the device
 step "4J1 adi2 list --json"              0 "${GH[@]}" "$JS" '"device"' "$W/adi2" list --json
 step "4J2 adi2 list ph12 --json"         0 "${GH[@]}" "$JS" '"volume"' "$W/adi2" list ph12 --json
